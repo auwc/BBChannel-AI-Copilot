@@ -369,6 +369,30 @@ class BBCWindowController:
         except Exception:
             return False
 
+    def _bring_to_foreground(self, hwnd: int) -> None:
+        """Reliably bring a window to the foreground even when called from a background process."""
+        try:
+            if win32gui.IsIconic(hwnd):
+                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+            fg = win32gui.GetForegroundWindow()
+            fg_tid = win32process.GetWindowThreadProcessId(fg)[0] if fg else 0
+            cur_tid = win32api.GetCurrentThreadId()
+            attached = False
+            try:
+                if fg_tid and fg_tid != cur_tid:
+                    win32process.AttachThreadInput(fg_tid, cur_tid, True)
+                    attached = True
+                win32gui.BringWindowToTop(hwnd)
+                win32gui.SetForegroundWindow(hwnd)
+            finally:
+                if attached:
+                    try:
+                        win32process.AttachThreadInput(fg_tid, cur_tid, False)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
     def click_tk_client_point(self, top_hwnd: int, cx: int, cy: int, fallback_real_mouse: bool = False) -> bool:
         """Click a client point inside a Tkinter window by drilling down to the deepest TkChild.
 
@@ -376,26 +400,24 @@ class BBCWindowController:
         Optionally falls back to a brief cursor-restoring real mouse click if requested.
         """
         try:
-            sx, sy = win32gui.ClientToScreen(top_hwnd, (int(cx), int(cy)))
             if fallback_real_mouse:
                 old_pos = win32api.GetCursorPos()
-                try:
-                    win32gui.SetForegroundWindow(top_hwnd)
-                except Exception:
-                    pass
-                time.sleep(0.06)
+                self._bring_to_foreground(top_hwnd)
+                time.sleep(0.08)
+                sx, sy = win32gui.ClientToScreen(top_hwnd, (int(cx), int(cy)))
                 win32api.SetCursorPos((sx, sy))
-                time.sleep(0.03)
+                time.sleep(0.04)
                 win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-                time.sleep(0.05)
+                time.sleep(0.06)
                 win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-                time.sleep(0.03)
+                time.sleep(0.04)
                 try:
                     win32api.SetCursorPos(old_pos)
                 except Exception:
                     pass
                 return True
 
+            sx, sy = win32gui.ClientToScreen(top_hwnd, (int(cx), int(cy)))
             cur = top_hwnd
             for _ in range(8):
                 pt_in_cur = win32gui.ScreenToClient(cur, (sx, sy))
@@ -423,11 +445,16 @@ class BBCWindowController:
         _, xy = self._match_start_stop_button(main_hwnd)
         return xy if xy is not None else fallback_xy
 
-    def click_bbc_start_button(self, main_hwnd: int) -> bool:
-        """Click the circular 开始/停止 button at the bottom-center of BBChannel and verify state flipped."""
+    def click_bbc_start_button(self, main_hwnd: int, bbc_pid: Optional[int] = None) -> bool:
+        """Click the circular 开始/停止 button at the bottom-center of BBChannel and verify it took effect."""
         _, _, cw, ch = win32gui.GetClientRect(main_hwnd)
         if cw <= 0 or ch <= 0:
             return False
+        if bbc_pid is None:
+            try:
+                _, bbc_pid = win32process.GetWindowThreadProcessId(main_hwnd)
+            except Exception:
+                bbc_pid = None
         before, xy = self._match_start_stop_button(main_hwnd)
         if xy is None:
             scale = min(cw / 800.0, ch / 600.0)
@@ -436,14 +463,22 @@ class BBCWindowController:
             cx, cy = xy
         log.info("点击 BBChannel 开始/停止 按钮: client=(%d, %d) [size=%dx%d, before_running=%s]", cx, cy, cw, ch, before)
         if before is None:
-            # Visual state unavailable -> use reliable cursor-restoring click directly
+            # Visual state unavailable -> use reliable foreground cursor-restoring click directly
             return self.click_tk_client_point(main_hwnd, cx, cy, fallback_real_mouse=True)
         ok = self.click_tk_client_point(main_hwnd, cx, cy, fallback_real_mouse=False)
         time.sleep(0.55)
+        popup_opened = bool(
+            bbc_pid
+            and (
+                self.find_named_tk_window(bbc_pid, "助战设置及刷本类型确认")
+                or self.find_named_tk_window(bbc_pid, "关闭字幕")
+            )
+        )
         after = self.is_bbc_running(main_hwnd)
-        if after == before:
-            log.info("后台 PostMessage 未触发 Tk 按钮状态切换，改用瞬时真实点击（自动还原鼠标）...")
+        if after == before and not popup_opened:
+            log.info("后台 PostMessage 未触发 Tk 按钮，改用置顶瞬时真实点击（自动还原鼠标）...")
             ok = self.click_tk_client_point(main_hwnd, cx, cy, fallback_real_mouse=True)
+            time.sleep(0.45)
         return ok
 
     def confirm_bbc_start_popups(self, bbc_pid: int, wait_s: float = 2.8) -> None:
@@ -564,22 +599,7 @@ class BBCSupervisor:
             log.info("单场 AI 接管结束: outcome=%s", outcome)
 
             if outcome == "handed_back" and self.enabled and not self._stop_all.is_set():
-                # Re-verify BBChannel window and resume native farming!
-                pid2, hwnd2 = self.ctrl.find_bbc_pid_and_main_hwnd()
-                if pid2 and hwnd2:
-                    for dlg in self.ctrl.find_bbc_dialogs(pid2):
-                        self.ctrl.dismiss_dialog(dlg, preference="ok")
-                    time.sleep(0.4)
-                    if self.ctrl.is_bbc_running(hwnd2) is True:
-                        log.info("检测到 BBChannel 已在运行中，无需重复点击开始。")
-                    else:
-                        self.status_text = "交还 BBChannel 继续机刷..."
-                        log.info("🔄 自动点击 BBChannel「开始」，恢复原版高速机刷！")
-                        self.ctrl.click_bbc_start_button(hwnd2)
-                        self.ctrl.confirm_bbc_start_popups(pid2, wait_s=3.0)
-                    self.status_text = "监护 BBC 机刷中"
-                else:
-                    self.status_text = "未找到 BBC 窗口"
+                self._resume_bbc_native()
             else:
                 self.status_text = "AI接管已停止" if outcome == "stopped" else f"接管结束({outcome})"
         except Exception as e:
@@ -593,7 +613,7 @@ class BBCSupervisor:
                 self.in_takeover = False
 
     def _resume_bbc_native(self) -> bool:
-        """Click BBChannel's Start button and auto-confirm pre-start popups."""
+        """Click BBChannel's Start button, confirm pre-start popups, and verify BBC actually started."""
         pid2, hwnd2 = self.ctrl.find_bbc_pid_and_main_hwnd()
         if not pid2 or not hwnd2:
             self.status_text = "未找到 BBC 窗口"
@@ -603,11 +623,19 @@ class BBCSupervisor:
         time.sleep(0.4)
         if self.ctrl.is_bbc_running(hwnd2) is True:
             log.info("检测到 BBChannel 已在运行中，无需重复点击开始。")
-        else:
-            self.status_text = "交还 BBChannel 继续机刷..."
-            log.info("🔄 自动点击 BBChannel「开始」，恢复原版高速机刷！")
-            self.ctrl.click_bbc_start_button(hwnd2)
+            self.status_text = "监护 BBC 机刷中"
+            return True
+
+        self.status_text = "交还 BBChannel 继续机刷..."
+        for attempt in (1, 2):
+            log.info("🔄 自动点击 BBChannel「开始」，恢复原版高速机刷！(第 %d 次)", attempt)
+            self.ctrl.click_bbc_start_button(hwnd2, bbc_pid=pid2)
             self.ctrl.confirm_bbc_start_popups(pid2, wait_s=3.0)
+            time.sleep(0.5)
+            running_now = self.ctrl.is_bbc_running(hwnd2)
+            log.info("BBChannel 启动后状态核验: running=%s", running_now)
+            if running_now is not False:
+                break
         self.status_text = "监护 BBC 机刷中"
         return True
 
@@ -786,7 +814,13 @@ class BBCSupervisor:
                 time.sleep(2.0)
                 return
 
-        # 2. Proactive pre-timeout peek (catches "该支援角色不存在 / 编制限制 / 先发成员不足" before BBC waits 180s)
+        # 2. Proactive pre-timeout peek (ONLY when BBChannel is actively running, not when user stopped it!)
+        if self.ctrl.is_bbc_running(main_hwnd) is False:
+            self._peek_scene_since = None
+            self._peek_last_frame = None
+            time.sleep(0.6)
+            return
+
         preempt_reason = self._proactive_fgo_peek()
         if preempt_reason:
             if preempt_reason.startswith("support_missing:"):
