@@ -281,31 +281,64 @@ class BBCWindowController:
             log.debug("capture_window_bgr 失败: %s", e)
             return None
 
-    def is_bbc_running(self, main_hwnd: int) -> Optional[bool]:
-        """Determine whether BBChannel's circular button currently shows '停止' (True) or '开始' (False)."""
+    def _match_start_stop_button(self, main_hwnd: int) -> Tuple[Optional[bool], Optional[Tuple[int, int]]]:
+        """Multi-scale opaque-center match for BBChannel's circular 开始/停止 button.
+
+        Returns (is_running, client_xy) where is_running is True='停止', False='开始', or None.
+        Cropping [30:124, 30:124] avoids transparent corner bleed on the 154x154 RGBA icons.
+        """
         if self._start_tmpl is None or self._stop_tmpl is None:
-            return None
+            return None, None
         bgr = self.capture_window_bgr(main_hwnd)
         if bgr is None:
-            return None
-        h, w = bgr.shape[:2]
-        # Crop bottom-center area around the circular 开始/停止 button
-        roi = bgr[int(h * 0.72):h, int(w * 0.38):int(w * 0.62)]
+            return None, None
+        wh, ww = bgr.shape[:2]
+        y0, x0 = int(wh * 0.70), int(ww * 0.35)
+        roi = bgr[y0:wh, x0:int(ww * 0.65)]
         if roi.size == 0:
-            return None
+            return None, None
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        scale = min(w / 800.0, h / 600.0)
-        btn_sz = max(30, int(round(100 * scale)))
-        st_t = cv2.resize(self._start_tmpl, (btn_sz, btn_sz))
-        sp_t = cv2.resize(self._stop_tmpl, (btn_sz, btn_sz))
-        if gray.shape[0] < btn_sz or gray.shape[1] < btn_sz:
-            return None
-        s_start = float(np.max(cv2.matchTemplate(gray, st_t, cv2.TM_CCOEFF_NORMED)))
-        s_stop = float(np.max(cv2.matchTemplate(gray, sp_t, cv2.TM_CCOEFF_NORMED)))
-        log.debug("BBC 按钮状态检测: start=%.3f vs stop=%.3f", s_start, s_stop)
-        if max(s_start, s_stop) < 0.45:
-            return None
-        return s_stop > s_start
+
+        # Crop opaque center square containing the bold '开始'/'停止' glyph
+        sh, sw = self._start_tmpl.shape[:2]
+        m = int(min(sh, sw) * 0.19)
+        st_core = self._start_tmpl[m:sh - m, m:sw - m]
+        sp_core = self._stop_tmpl[m:sh - m, m:sw - m]
+
+        best_start, best_stop = -1.0, -1.0
+        best_loc = (0, 0)
+        best_sz = 95
+        best_any = -1.0
+        for sz in (75, 95, 110, 130):
+            if gray.shape[0] < sz or gray.shape[1] < sz:
+                continue
+            r_st = cv2.matchTemplate(gray, cv2.resize(st_core, (sz, sz)), cv2.TM_CCOEFF_NORMED)
+            r_sp = cv2.matchTemplate(gray, cv2.resize(sp_core, (sz, sz)), cv2.TM_CCOEFF_NORMED)
+            _, vs, _, ls = cv2.minMaxLoc(r_st)
+            _, vp, _, lp = cv2.minMaxLoc(r_sp)
+            if float(vs) > best_start:
+                best_start = float(vs)
+            if float(vp) > best_stop:
+                best_stop = float(vp)
+            top_v, top_l = (float(vp), lp) if float(vp) >= float(vs) else (float(vs), ls)
+            if top_v > best_any:
+                best_any = top_v
+                best_loc = top_l
+                best_sz = sz
+
+        log.debug("BBC 按钮状态检测: start=%.3f vs stop=%.3f (best_sz=%d)", best_start, best_stop, best_sz)
+        if best_any < 0.48:
+            return None, None
+        wl, wt, _, _ = win32gui.GetWindowRect(main_hwnd)
+        scr_x = wl + x0 + best_loc[0] + best_sz // 2
+        scr_y = wt + y0 + best_loc[1] + best_sz // 2
+        client_xy = win32gui.ScreenToClient(main_hwnd, (scr_x, scr_y))
+        return (best_stop > best_start), client_xy
+
+    def is_bbc_running(self, main_hwnd: int) -> Optional[bool]:
+        """Determine whether BBChannel's circular button currently shows '停止' (True) or '开始' (False)."""
+        running, _ = self._match_start_stop_button(main_hwnd)
+        return running
 
     def dismiss_dialog(self, dlg: DialogInfo, preference: str = "ok") -> bool:
         """Click the desired button on a Win32 MessageBox without stealing mouse focus."""
@@ -387,52 +420,30 @@ class BBCWindowController:
         _, _, cw, ch = win32gui.GetClientRect(main_hwnd)
         scale = min(cw / 800.0, ch / 600.0)
         fallback_xy = (cw // 2, int(round(ch - 70.0 * scale)))
-        if self._start_tmpl is None or self._stop_tmpl is None:
-            return fallback_xy
-        bgr = self.capture_window_bgr(main_hwnd)
-        if bgr is None:
-            return fallback_xy
-        wh, ww = bgr.shape[:2]
-        y0, x0 = int(wh * 0.70), int(ww * 0.35)
-        roi = bgr[y0:wh, x0:int(ww * 0.65)]
-        if roi.size == 0:
-            return fallback_xy
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        btn_sz = max(30, int(round(100 * min(ww / 800.0, wh / 600.0))))
-        if gray.shape[0] < btn_sz or gray.shape[1] < btn_sz:
-            return fallback_xy
-        best_score = -1.0
-        best_loc = (0, 0)
-        for tmpl in (self._start_tmpl, self._stop_tmpl):
-            rt = cv2.resize(tmpl, (btn_sz, btn_sz))
-            res = cv2.matchTemplate(gray, rt, cv2.TM_CCOEFF_NORMED)
-            _, mv, _, ml = cv2.minMaxLoc(res)
-            if float(mv) > best_score:
-                best_score = float(mv)
-                best_loc = ml
-        if best_score < 0.45:
-            return fallback_xy
-        # Convert window-rect pixel center to client coordinates
-        wl, wt, _, _ = win32gui.GetWindowRect(main_hwnd)
-        scr_x = wl + x0 + best_loc[0] + btn_sz // 2
-        scr_y = wt + y0 + best_loc[1] + btn_sz // 2
-        return win32gui.ScreenToClient(main_hwnd, (scr_x, scr_y))
+        _, xy = self._match_start_stop_button(main_hwnd)
+        return xy if xy is not None else fallback_xy
 
     def click_bbc_start_button(self, main_hwnd: int) -> bool:
         """Click the circular 开始/停止 button at the bottom-center of BBChannel and verify state flipped."""
         _, _, cw, ch = win32gui.GetClientRect(main_hwnd)
         if cw <= 0 or ch <= 0:
             return False
-        before = self.is_bbc_running(main_hwnd)
-        cx, cy = self._locate_start_button_client_xy(main_hwnd)
+        before, xy = self._match_start_stop_button(main_hwnd)
+        if xy is None:
+            scale = min(cw / 800.0, ch / 600.0)
+            cx, cy = cw // 2, int(round(ch - 70.0 * scale))
+        else:
+            cx, cy = xy
         log.info("点击 BBChannel 开始/停止 按钮: client=(%d, %d) [size=%dx%d, before_running=%s]", cx, cy, cw, ch, before)
+        if before is None:
+            # Visual state unavailable -> use reliable cursor-restoring click directly
+            return self.click_tk_client_point(main_hwnd, cx, cy, fallback_real_mouse=True)
         ok = self.click_tk_client_point(main_hwnd, cx, cy, fallback_real_mouse=False)
-        if before is not None:
-            time.sleep(0.55)
-            after = self.is_bbc_running(main_hwnd)
-            if after == before:
-                log.info("后台 PostMessage 未触发 Tk 按钮状态切换，改用瞬时真实点击（自动还原鼠标）...")
-                ok = self.click_tk_client_point(main_hwnd, cx, cy, fallback_real_mouse=True)
+        time.sleep(0.55)
+        after = self.is_bbc_running(main_hwnd)
+        if after == before:
+            log.info("后台 PostMessage 未触发 Tk 按钮状态切换，改用瞬时真实点击（自动还原鼠标）...")
+            ok = self.click_tk_client_point(main_hwnd, cx, cy, fallback_real_mouse=True)
         return ok
 
     def confirm_bbc_start_popups(self, bbc_pid: int, wait_s: float = 2.8) -> None:
@@ -522,6 +533,7 @@ class BBCSupervisor:
         with self._lock:
             self.in_takeover = True
             self._abort_takeover.clear()
+            self._manual_trigger.clear()
         try:
             self.takeover_count += 1
             log.info("================ ⚡ 触发第 %d 次 AI 接管 (%s) ================", self.takeover_count, reason)
@@ -576,6 +588,7 @@ class BBCSupervisor:
         finally:
             self._peek_scene_since = None
             self._peek_last_frame = None
+            self._manual_trigger.clear()
             with self._lock:
                 self.in_takeover = False
 
@@ -660,6 +673,7 @@ class BBCSupervisor:
         finally:
             self._peek_scene_since = None
             self._peek_last_frame = None
+            self._manual_trigger.clear()
             with self._lock:
                 self.in_takeover = False
 

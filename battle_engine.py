@@ -476,6 +476,8 @@ class AdaptiveBattleEngine:
         # Determine which NP cards are ready
         def _is_np_ready(s: int) -> bool:
             if state is not None:
+                if not state.alive[s - 1]:
+                    return False
                 nv = state.np_values[s - 1]
                 if nv >= 100:
                     return True
