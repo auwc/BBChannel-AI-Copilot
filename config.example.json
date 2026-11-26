@@ -1,0 +1,54 @@
+{
+    "bbc_root": "..",
+    "device": {
+        "backend": "adb",
+        "adb_serial": "127.0.0.1:7555",
+        "adb_path": "",
+        "mumu_install_path": "",
+        "mumu_index": 0,
+        "mumu_pkg": "com.bilibili.fatego",
+        "touch_jitter_px": 6,
+        "action_delay": 0.25
+    },
+    "gameplay": {
+        "server": "CH",
+        "bbc_script_path": "../scripts_settings.json",
+        "bbc_script_page": "page0",
+        "max_quests": 0,
+        "eat_apple": true,
+        "apple_priority": [
+            "blue",
+            "copper",
+            "silver",
+            "gold"
+        ],
+        "prefer_dps_slots": [
+            2,
+            1,
+            3
+        ],
+        "cast_npc_skills": true,
+        "use_master_skills": true,
+        "master_skill_final_wave_only": true,
+        "burst_all_np": true,
+        "decline_friend_request": true,
+        "loop_interval": 0.6
+    },
+    "ai": {
+        "enabled": true,
+        "base_url": "https://api.deepseek.com",
+        "api_key": "YOUR_API_KEY_OR_SET_ENV_FGO_AI_API_KEY",
+        "model": "deepseek-flash",
+        "timeout": 30.0,
+        "max_calls_per_hour": 120,
+        "max_budget": 2.0,
+        "battle_ai_from_turn": 0,
+        "stuck_seconds_for_ai": 6.0,
+        "static_diff_threshold": 3.0,
+        "save_debug_images": true,
+        "price_currency": "",
+        "input_price_per_1m": null,
+        "cached_input_price_per_1m": null,
+        "output_price_per_1m": null
+    }
+}

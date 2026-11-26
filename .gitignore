@@ -1,0 +1,22 @@
+# Secrets & local user config (NEVER commit API keys!)
+config.json
+
+# Runtime logs, debug screenshots, and token usage history
+debug_logs/
+test_screen.png
+*.log
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# IDE & OS junk
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

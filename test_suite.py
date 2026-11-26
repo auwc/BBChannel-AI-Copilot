@@ -1,0 +1,301 @@
+"""Automated verification suite for ai_interlude modules using real BBChannel assets."""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+from typing import List, Tuple
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ai_agent import draw_coordinate_grid, encode_image_b64, extract_json
+from battle_engine import AdaptiveBattleEngine, InterludeRunner, pick_best_command_cards
+from config import APP_DIR, BBC_ROOT, load_config
+from device import BaseDevice, CoordMapper
+from vision import CardInfo, Scene, VisionEngine, imread_unicode
+
+
+class MockDevice(BaseDevice):
+    """In-memory mock device that replays screenshots and records actions."""
+
+    def __init__(self, screens: List[np.ndarray]) -> None:
+        super().__init__(jitter_px=0, action_delay=0.0, dry_run=False)
+        self.screens = screens
+        self.idx = 0
+        self.actions: List[Tuple[str, tuple]] = []
+
+    def connect(self) -> None:
+        pass
+
+    def raw_snapshot(self) -> np.ndarray:
+        img = self.screens[min(self.idx, len(self.screens) - 1)]
+        if self.idx < len(self.screens) - 1:
+            self.idx += 1
+        return img
+
+    def raw_touch(self, x: int, y: int) -> None:
+        self.actions.append(("touch", (x, y)))
+
+    def raw_swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 350) -> None:
+        self.actions.append(("swipe", (x1, y1, x2, y2, duration_ms)))
+
+
+class TestAIInterlude(unittest.TestCase):
+    def setUp(self) -> None:
+        self.cfg = load_config(APP_DIR / "config.json")
+        self.vision = VisionEngine(self.cfg.assets_dir(), server="CH")
+
+    def test_config_and_adb_resolution(self) -> None:
+        self.assertEqual(self.cfg.gameplay.server, "CH")
+        self.assertEqual(self.cfg.device.adb_serial, "127.0.0.1:7555")
+        adb_path = self.cfg.resolve_adb_path()
+        self.assertTrue(Path(adb_path).is_file(), f"Bundled adb not found: {adb_path}")
+
+    def test_coord_mapper_aspect_ratios(self) -> None:
+        # Exact 16:9
+        m1 = CoordMapper(1920, 1080)
+        self.assertEqual(m1.pt_to_device(960, 540), (960, 540))
+
+        # Ultrawide 2400x1080 (dx = 240)
+        m2 = CoordMapper(2400, 1080)
+        self.assertEqual(m2.pt_to_device(0, 0), (240, 0))
+        self.assertEqual(m2.pt_to_device(960, 540), (1200, 540))
+
+        # Normalize ultrawide canvas -> 1920x1080
+        canvas = np.zeros((1080, 2400, 3), dtype=np.uint8)
+        norm = m2.normalize_screen(canvas)
+        self.assertEqual(norm.shape, (1080, 1920, 3))
+
+    def test_vision_on_real_workspace_screenshots(self) -> None:
+        # Verify real error/game images in workspace load and classify accurately
+        expected_map = {
+            "checkNpErrorImage.png": Scene.BATTLE_MAIN,
+            "checkAliveErrorImage.png": Scene.BATTLE_MAIN,
+            "checkTeamErrorImage.png": Scene.TEAM_CONFIRM,
+        }
+        for fname in ("gamewnd.png", "checkNpErrorImage.png", "checkAliveErrorImage.png", "checkTeamErrorImage.png"):
+            p = BBC_ROOT / fname
+            if p.is_file():
+                img = imread_unicode(p)
+                self.assertIsNotNone(img)
+                norm = CoordMapper(img.shape[1], img.shape[0]).normalize_screen(img)
+                scene, match = self.vision.detect_scene(norm)
+                print(f"  [real img] {fname} ({img.shape[1]}x{img.shape[0]}) -> {scene.value} (score={match.score:.3f})")
+                if fname in expected_map:
+                    self.assertEqual(scene, expected_map[fname])
+
+    def test_synthetic_scene_detection(self) -> None:
+        # Place real templates onto a 1920x1080 canvas and verify exact detection
+        cases = [
+            (self.vision.bpath("attack.png"), (1700, 960), Scene.BATTLE_MAIN),
+            (self.vision.bpath("back.png"), (1720, 990), Scene.BATTLE_CARDS),
+            (self.vision.bpath("bzxz.png"), (800, 400), Scene.FORMATION_RESTRICTED),
+            (self.vision.bpath("start_battle.png"), (1660, 960), Scene.TEAM_CONFIRM),
+            (self.vision.bpath("listupdatebtn.png"), (1350, 165), Scene.ASSIST_SELECT),
+            (self.vision.bpath("needSkip1.png"), (1720, 40), Scene.STORY_SKIP),
+            (self.vision.ipath("gotoStage.png"), (1150, 200), Scene.INTERLUDE_GOTO_STAGE),
+            (self.vision.ipath("gotoInterlude.png"), (40, 150), Scene.INTERLUDE_MENU),
+        ]
+        for tmpl_path, (x, y), expected in cases:
+            tmpl = imread_unicode(tmpl_path)
+            self.assertIsNotNone(tmpl, f"Missing template {tmpl_path}")
+            canvas = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            th, tw = tmpl.shape[:2]
+            canvas[y:y + th, x:x + tw] = tmpl
+            scene, m = self.vision.detect_scene(canvas)
+            self.assertEqual(scene, expected, f"Failed on {tmpl_path.name}: got {scene}")
+            self.assertGreater(m.score, 0.95)
+
+    def test_card_picker_brave_chain_and_weak(self) -> None:
+        cards = [
+            CardInfo(0, "Q", advantage=0, crit_star=10, sealed=False, servant_cluster=1),
+            CardInfo(1, "B", advantage=1, crit_star=30, sealed=False, servant_cluster=0),
+            CardInfo(2, "B", advantage=1, crit_star=20, sealed=False, servant_cluster=0),
+            CardInfo(3, "A", advantage=1, crit_star=10, sealed=False, servant_cluster=0),
+            CardInfo(4, "B", advantage=-1, crit_star=0, sealed=True, servant_cluster=2),
+        ]
+        picked = pick_best_command_cards(cards, 3)
+        # Should pick the 3 weak cards from servant_cluster=0 (Brave Chain), Buster first!
+        self.assertEqual(set(picked), {1, 2, 3})
+        self.assertIn(picked[0], (1, 2))
+
+    def test_ai_helpers(self) -> None:
+        raw = '```json\n{"action": "click", "x": 1400, "y": 320, "reason": "进入幕间"}\n```'
+        parsed = extract_json(raw)
+        self.assertEqual(parsed["action"], "click")
+        self.assertEqual(parsed["x"], 1400)
+
+        canvas = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+        grid = draw_coordinate_grid(canvas)
+        self.assertEqual(grid.shape, (1080, 1920, 3))
+        b64 = encode_image_b64(canvas, add_grid=True)
+        self.assertGreater(len(b64), 1000)
+
+        # Verify UsageTracker calculation with cache hits
+        import tempfile
+        from types import SimpleNamespace
+        from ai_agent import UsageTracker
+        from config import AIConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            log_p = Path(td) / "usage.jsonl"
+            tr = UsageTracker(AIConfig(model="deepseek-flash"), log_p)
+            usage = SimpleNamespace(prompt_tokens=2000, prompt_cache_hit_tokens=1000, completion_tokens=100, total_tokens=2100)
+            tr.record("nav", usage, latency_s=1.2)
+            # uncached 1000 * 1.0 + cached 1000 * 0.2 + out 100 * 2.0 = 1400 / 1e6 = 0.0014 CNY
+            self.assertAlmostEqual(tr.session.estimated_cost, 0.0014, places=6)
+            self.assertIn("预估费用", tr.format_session_summary())
+            self.assertIn("deepseek-flash", UsageTracker.format_history_summary(log_p))
+
+    def test_locked_assist_skips_team_check_in_runner(self) -> None:
+        # Simulate Assist -> Team Confirm -> Battle Result (1 quest) without any servant verification!
+        def make_screen(tmpl_path: Path, x: int, y: int) -> np.ndarray:
+            c = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            t = imread_unicode(tmpl_path)
+            assert t is not None
+            c[y:y + t.shape[0], x:x + t.shape[1]] = t
+            return c
+
+        screens = [
+            make_screen(self.vision.bpath("listupdatebtn.png"), 1350, 165),
+            make_screen(self.vision.bpath("start_battle.png"), 1660, 960),
+            make_screen(self.vision.bpath("next.png"), 1550, 930),
+        ]
+        dev = MockDevice(screens)
+        self.cfg.ai.enabled = False
+        self.cfg.gameplay.max_quests = 1
+        from ai_agent import FGOAIAgent
+        runner = InterludeRunner(dev, self.vision, FGOAIAgent(self.cfg.ai), self.cfg)
+        runner._in_battle = True  # So BATTLE_RESULT increments completed_quests to 1 and exits cleanly
+        runner.run()
+        self.assertEqual(runner.completed_quests, 1)
+        self.assertEqual(len(dev.actions), 3)  # Click assist -> Click start -> Click next
+
+    def test_bbc_script_and_motion_gate(self) -> None:
+        from battle_engine import load_bbc_script
+        from vision import frame_diff_score, is_transition_frame
+
+        bbc = load_bbc_script(self.cfg)
+        self.assertIsNotNone(bbc)
+        self.assertIn("round1_turn0_skill", bbc)
+        self.assertIn("round1_turn0_np", bbc)
+
+        black = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        white = np.full((1080, 1920, 3), 252, dtype=np.uint8)
+        self.assertTrue(is_transition_frame(black))
+        self.assertTrue(is_transition_frame(white))
+        self.assertEqual(self.vision.detect_scene(black)[0], Scene.LOADING)
+        self.assertEqual(self.vision.detect_scene(white)[0], Scene.LOADING)
+
+        # Static vs animating frame diff
+        self.assertLess(frame_diff_score(black, black), 0.1)
+        self.assertGreater(frame_diff_score(black, white), 200.0)
+
+    def test_team_confirm_streak_escalates_to_formation_ai(self) -> None:
+        # Simulate clicking start_battle 3 times while blocked by a "编制限制" popup
+        c = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        t = imread_unicode(self.vision.bpath("start_battle.png"))
+        assert t is not None
+        c[960:960 + t.shape[0], 1660:1660 + t.shape[1]] = t
+        dev = MockDevice([c, c, c, c])
+
+        class FakeAI:
+            is_ready = True
+            def __init__(self):
+                self.formation_calls = 0
+            def resolve_formation_restriction(self, screen, hist):
+                self.formation_calls += 1
+                return {"action": "give_up", "reason": "test stop"}
+
+        fake_ai = FakeAI()
+        runner = InterludeRunner(dev, self.vision, fake_ai, self.cfg)
+        runner.run()
+        self.assertEqual(fake_ai.formation_calls, 1)
+        self.assertTrue(runner._resolving_formation)
+
+    def test_bbc_dialog_classifier_and_single_handoff(self) -> None:
+        from bbc_supervisor import classify_bbc_dialog
+
+        self.assertEqual(classify_bbc_dialog("队伍配置错误！", "队伍和游戏中不符"), ("takeover", "cancel"))
+        self.assertEqual(classify_bbc_dialog("脚本停止！", "编制限制！需手动编制队伍。"), ("takeover", "ok"))
+        self.assertEqual(classify_bbc_dialog("脚本停止！", "等待目标图像超时"), ("takeover", "ok"))
+        self.assertEqual(classify_bbc_dialog("脚本停止！", "该助战不存在，脚本已停止"), ("takeover", "ok"))
+        self.assertEqual(classify_bbc_dialog("警告", "该支援角色不存在。"), ("takeover", "ok"))
+        self.assertEqual(classify_bbc_dialog("任务结束！", "已完成设定次数刷本任务！"), ("intentional_stop", "ignore"))
+        self.assertEqual(classify_bbc_dialog("脚本停止！", "从者羁绊满级大于等于10级"), ("intentional_stop", "ignore"))
+
+        # Test single-quest handoff: Story skip -> Assist Select => hands back right at BBC-compatible stage!
+        def make_screen(tmpl_path: Path, x: int, y: int) -> np.ndarray:
+            c = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            t = imread_unicode(tmpl_path)
+            assert t is not None
+            c[y:y + t.shape[0], x:x + t.shape[1]] = t
+            return c
+
+        screens = [
+            make_screen(self.vision.bpath("needSkip1.png"), 1720, 40),
+            make_screen(self.vision.bpath("listupdatebtn.png"), 1350, 165),
+        ]
+        dev = MockDevice(screens)
+        self.cfg.ai.enabled = False
+        from ai_agent import FGOAIAgent
+        runner = InterludeRunner(dev, self.vision, FGOAIAgent(self.cfg.ai), self.cfg)
+        outcome = runner.run_single_handoff(max_minutes=1.0)
+        self.assertEqual(outcome, "handed_back")
+
+    def test_support_missing_modal_detection_and_zero_token_exit(self) -> None:
+        # Synthetic '该支援角色不存在。[退出]' translucent modal over dark '小贴士' loading screen
+        modal = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        # Translucent blue modal body (BGR: high B, low R)
+        modal[120:900, 260:1660] = (180, 110, 60)
+        # Centered white [退出] button pill + dark '退出' text block inside
+        modal[808:882, 790:1130] = (235, 235, 235)
+        modal[822:868, 920:1000] = (25, 25, 25)
+
+        sc, m = self.vision.detect_scene(modal)
+        self.assertEqual(sc, Scene.SUPPORT_MISSING)
+        self.assertTrue(m.found)
+        self.assertGreater(m.center[0], 900)
+        self.assertLess(m.center[0], 1020)
+
+        # Real captured screenshot from debug_logs (if present) must also match SUPPORT_MISSING
+        real_pos = APP_DIR / "debug_logs" / "20261126_162156_nav.jpg"
+        if real_pos.is_file():
+            img_pos = imread_unicode(real_pos)
+            assert img_pos is not None
+            self.assertEqual(self.vision.detect_scene(img_pos)[0], Scene.SUPPORT_MISSING)
+
+        # Normal loading screen (tips.png over dark background, NO white [退出] button) must stay LOADING
+        normal_load = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        t_tips = imread_unicode(self.vision.bpath("tips.png"))
+        assert t_tips is not None
+        normal_load[180:180 + t_tips.shape[0], 850:850 + t_tips.shape[1]] = t_tips
+        self.assertEqual(self.vision.detect_scene(normal_load)[0], Scene.LOADING)
+
+        # InterludeRunner should click [退出] at 0 Token when encountering SUPPORT_MISSING
+        story_screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        t_skip = imread_unicode(self.vision.bpath("needSkip1.png"))
+        assert t_skip is not None
+        story_screen[40:40 + t_skip.shape[0], 1720:1720 + t_skip.shape[1]] = t_skip
+
+        assist_screen = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        t_upd = imread_unicode(self.vision.bpath("listupdatebtn.png"))
+        assert t_upd is not None
+        assist_screen[165:165 + t_upd.shape[0], 1350:1350 + t_upd.shape[1]] = t_upd
+
+        dev = MockDevice([modal, story_screen, assist_screen])
+        self.cfg.ai.enabled = False
+        from ai_agent import FGOAIAgent
+        runner = InterludeRunner(dev, self.vision, FGOAIAgent(self.cfg.ai), self.cfg)
+        outcome = runner.run_single_handoff(max_minutes=1.0)
+        self.assertEqual(outcome, "handed_back")
+        touch_actions = [a[1] for a in dev.actions if a[0] == "touch"]
+        self.assertGreaterEqual(len(touch_actions), 1)
+        self.assertTrue(790 <= touch_actions[0][0] <= 1130 and 800 <= touch_actions[0][1] <= 890)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
