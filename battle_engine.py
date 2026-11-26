@@ -583,9 +583,12 @@ class InterludeRunner:
     def _should_stop(self) -> bool:
         return bool(self.stop_event and self.stop_event.is_set())
 
-    def run_single_handoff(self, max_minutes: float = 15.0) -> str:
-        """Take over ONE unsupported battle/story node from BBChannel, then return cleanly
-        once the battle finishes and FGO returns to a BBC-resumable screen.
+    def run_single_handoff(self, max_minutes: float = 20.0) -> str:
+        """Take over ONE unsupported battle/story chain from BBChannel, then return cleanly
+        once FGO reaches a BBC-resumable screen (ASSIST_SELECT / RUN_AGAIN).
+
+        `max_minutes` acts as a per-quest inactivity deadline (resets every time a battle completes),
+        so multi-arrow locked-formation Interludes with no ASSIST_SELECT screen in between never abort mid-run.
 
         Returns a short outcome string: 'handed_back', 'stopped', 'timeout', or 'failed'.
         """
@@ -598,7 +601,7 @@ class InterludeRunner:
         self._formation_steps.clear()
         self._team_confirm_streak = 0
         self._assist_streak = 0
-        return self._run_loop(handoff_single=True, deadline=time.time() + max_minutes * 60.0)
+        return self._run_loop(handoff_single=True, per_quest_timeout_s=max_minutes * 60.0)
 
     def _eat_apple(self, screen: np.ndarray) -> bool:
         if not self.cfg.gameplay.eat_apple:
@@ -699,9 +702,10 @@ class InterludeRunner:
                  self.cfg.gameplay.max_quests or "无限",
                  "启用" if self.ai.is_ready else "纯规则模式")
         log.info("按 Ctrl+C 可随时安全停止。")
-        self._run_loop(handoff_single=False, deadline=None)
+        self._run_loop(handoff_single=False, per_quest_timeout_s=None)
 
-    def _run_loop(self, handoff_single: bool, deadline: Optional[float]) -> str:
+    def _run_loop(self, handoff_single: bool, per_quest_timeout_s: Optional[float]) -> str:
+        deadline = (time.time() + per_quest_timeout_s) if per_quest_timeout_s is not None else None
         while True:
             if self._should_stop():
                 log.info("收到停止信号，退出循环。")
@@ -844,6 +848,8 @@ class InterludeRunner:
                 if self._in_battle:
                     self._in_battle = False
                     self.completed_quests += 1
+                    if per_quest_timeout_s is not None:
+                        deadline = time.time() + per_quest_timeout_s
                     log.info("🎉 战斗结束！累计完成：%d 场", self.completed_quests)
                 # Click matched next button or safe skip area
                 if self.vision.match(screen, self.vision.bpath("next.png"), roi=(1460, 870, 1900, 1060), threshold=0.72).found:

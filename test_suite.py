@@ -222,6 +222,14 @@ class TestAIInterlude(unittest.TestCase):
         self.assertEqual(classify_bbc_dialog("队伍配置错误！", "队伍和游戏中不符"), ("takeover", "cancel"))
         self.assertEqual(classify_bbc_dialog("脚本停止！", "编制限制！需手动编制队伍。"), ("takeover", "ok"))
         self.assertEqual(classify_bbc_dialog("脚本停止！", "等待目标图像超时"), ("takeover", "ok"))
+        # Real BBChannel error dialog prepends "页面0任务结束!" BEFORE the traceback/timeout!
+        self.assertEqual(
+            classify_bbc_dialog(
+                "脚本停止！",
+                "页面0任务结束!\n等待目标图像超时:\nTraceback (most recent call last):\nerrors.WaitTimeOut: out of time",
+            ),
+            ("takeover", "ok"),
+        )
         self.assertEqual(classify_bbc_dialog("脚本停止！", "该助战不存在，脚本已停止"), ("takeover", "ok"))
         self.assertEqual(classify_bbc_dialog("警告", "该支援角色不存在。"), ("takeover", "ok"))
         self.assertEqual(classify_bbc_dialog("任务结束！", "已完成设定次数刷本任务！"), ("intentional_stop", "ignore"))

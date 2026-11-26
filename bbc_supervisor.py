@@ -57,8 +57,8 @@ INTENTIONAL_STOP_KEYWORDS = (
     "没有可用的苹果",
     "羁绊满级",
     "掉落礼装",
-    "任务结束",
     "用户退出",
+    "脚本正常结束",
 )
 
 RECOVERABLE_ERROR_KEYWORDS = (
@@ -67,6 +67,11 @@ RECOVERABLE_ERROR_KEYWORDS = (
     "等待目标图像超时",
     "等待超时",
     "超时",
+    "WaitTimeOut",
+    "out of time",
+    "Traceback",
+    "Error:",
+    "Exception",
     "未检测到可执行关卡",
     "NP检测出错",
     "指令卡检测出错",
@@ -108,13 +113,17 @@ def classify_bbc_dialog(title: str, body: str) -> Tuple[str, str]:
     if "助战排序不符合" in t:
         return "takeover", "no"
 
-    # Normal completion / resource exhaustion -> leave for user
+    # Explicit error / timeout / traceback ALWAYS triggers takeover,
+    # even though BBChannel prepends "页面0任务结束!" to every stop dialog!
+    if any(kw in b for kw in RECOVERABLE_ERROR_KEYWORDS):
+        return "takeover", "ok"
+
+    # Normal completion / resource exhaustion (with NO error keywords) -> leave for user
     if any(kw in b for kw in INTENTIONAL_STOP_KEYWORDS) or any(kw in t for kw in ("任务结束",)):
         return "intentional_stop", "ignore"
 
-    if any(kw in t for kw in ("脚本停止", "警告", "错误")) or any(kw in b for kw in RECOVERABLE_ERROR_KEYWORDS):
-        if any(kw in b for kw in RECOVERABLE_ERROR_KEYWORDS) or "脚本停止" in t:
-            return "takeover", "ok"
+    if any(kw in t for kw in ("脚本停止", "警告", "错误")):
+        return "takeover", "ok"
 
     return "ignore", ""
 
@@ -327,10 +336,33 @@ class BBCWindowController:
         except Exception:
             return False
 
-    def click_tk_client_point(self, top_hwnd: int, cx: int, cy: int) -> bool:
-        """Click a client point inside a Tkinter window by drilling down to the deepest TkChild."""
+    def click_tk_client_point(self, top_hwnd: int, cx: int, cy: int, fallback_real_mouse: bool = False) -> bool:
+        """Click a client point inside a Tkinter window by drilling down to the deepest TkChild.
+
+        Sends WM_MOUSEMOVE first so Tkinter activates hover/Enter state before ButtonPress/Release.
+        Optionally falls back to a brief cursor-restoring real mouse click if requested.
+        """
         try:
             sx, sy = win32gui.ClientToScreen(top_hwnd, (int(cx), int(cy)))
+            if fallback_real_mouse:
+                old_pos = win32api.GetCursorPos()
+                try:
+                    win32gui.SetForegroundWindow(top_hwnd)
+                except Exception:
+                    pass
+                time.sleep(0.06)
+                win32api.SetCursorPos((sx, sy))
+                time.sleep(0.03)
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                time.sleep(0.05)
+                win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                time.sleep(0.03)
+                try:
+                    win32api.SetCursorPos(old_pos)
+                except Exception:
+                    pass
+                return True
+
             cur = top_hwnd
             for _ in range(8):
                 pt_in_cur = win32gui.ScreenToClient(cur, (sx, sy))
@@ -340,24 +372,68 @@ class BBCWindowController:
                 cur = child
             tx, ty = win32gui.ScreenToClient(cur, (sx, sy))
             lparam = win32api.MAKELONG(tx, ty)
+            win32gui.PostMessage(cur, win32con.WM_MOUSEMOVE, 0, lparam)
+            time.sleep(0.03)
             win32gui.PostMessage(cur, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lparam)
-            time.sleep(0.05)
+            time.sleep(0.06)
             win32gui.PostMessage(cur, win32con.WM_LBUTTONUP, 0, lparam)
             return True
         except Exception as e:
             log.error("点击 BBChannel 窗口失败: %s", e)
             return False
 
+    def _locate_start_button_client_xy(self, main_hwnd: int) -> Tuple[int, int]:
+        """Locate BBChannel's circular 开始/停止 button in client coordinates via visual match (with math fallback)."""
+        _, _, cw, ch = win32gui.GetClientRect(main_hwnd)
+        scale = min(cw / 800.0, ch / 600.0)
+        fallback_xy = (cw // 2, int(round(ch - 70.0 * scale)))
+        if self._start_tmpl is None or self._stop_tmpl is None:
+            return fallback_xy
+        bgr = self.capture_window_bgr(main_hwnd)
+        if bgr is None:
+            return fallback_xy
+        wh, ww = bgr.shape[:2]
+        y0, x0 = int(wh * 0.70), int(ww * 0.35)
+        roi = bgr[y0:wh, x0:int(ww * 0.65)]
+        if roi.size == 0:
+            return fallback_xy
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        btn_sz = max(30, int(round(100 * min(ww / 800.0, wh / 600.0))))
+        if gray.shape[0] < btn_sz or gray.shape[1] < btn_sz:
+            return fallback_xy
+        best_score = -1.0
+        best_loc = (0, 0)
+        for tmpl in (self._start_tmpl, self._stop_tmpl):
+            rt = cv2.resize(tmpl, (btn_sz, btn_sz))
+            res = cv2.matchTemplate(gray, rt, cv2.TM_CCOEFF_NORMED)
+            _, mv, _, ml = cv2.minMaxLoc(res)
+            if float(mv) > best_score:
+                best_score = float(mv)
+                best_loc = ml
+        if best_score < 0.45:
+            return fallback_xy
+        # Convert window-rect pixel center to client coordinates
+        wl, wt, _, _ = win32gui.GetWindowRect(main_hwnd)
+        scr_x = wl + x0 + best_loc[0] + btn_sz // 2
+        scr_y = wt + y0 + best_loc[1] + btn_sz // 2
+        return win32gui.ScreenToClient(main_hwnd, (scr_x, scr_y))
+
     def click_bbc_start_button(self, main_hwnd: int) -> bool:
-        """Click the circular 开始/停止 button at the bottom-center of BBChannel."""
+        """Click the circular 开始/停止 button at the bottom-center of BBChannel and verify state flipped."""
         _, _, cw, ch = win32gui.GetClientRect(main_hwnd)
         if cw <= 0 or ch <= 0:
             return False
-        scale = min(cw / 800.0, ch / 600.0)
-        cx = cw // 2
-        cy = int(round(ch - 70.0 * scale))
-        log.info("点击 BBChannel 开始/停止 按钮: client=(%d, %d) [size=%dx%d]", cx, cy, cw, ch)
-        return self.click_tk_client_point(main_hwnd, cx, cy)
+        before = self.is_bbc_running(main_hwnd)
+        cx, cy = self._locate_start_button_client_xy(main_hwnd)
+        log.info("点击 BBChannel 开始/停止 按钮: client=(%d, %d) [size=%dx%d, before_running=%s]", cx, cy, cw, ch, before)
+        ok = self.click_tk_client_point(main_hwnd, cx, cy, fallback_real_mouse=False)
+        if before is not None:
+            time.sleep(0.55)
+            after = self.is_bbc_running(main_hwnd)
+            if after == before:
+                log.info("后台 PostMessage 未触发 Tk 按钮状态切换，改用瞬时真实点击（自动还原鼠标）...")
+                ok = self.click_tk_client_point(main_hwnd, cx, cy, fallback_real_mouse=True)
+        return ok
 
     def confirm_bbc_start_popups(self, bbc_pid: int, wait_s: float = 2.8) -> None:
         """If BBChannel pops up '助战设置及刷本类型确认' or subtitle reminder after Start, confirm it."""
@@ -369,7 +445,10 @@ class BBCWindowController:
                 _, _, w, h = win32gui.GetClientRect(sub_hwnd)
                 log.info("自动确认 BBChannel 字幕提示窗口")
                 self.click_tk_client_point(sub_hwnd, int(w * 0.82), int(h * 0.88))
-                time.sleep(0.4)
+                time.sleep(0.45)
+                if win32gui.IsWindow(sub_hwnd) and win32gui.IsWindowVisible(sub_hwnd):
+                    self.click_tk_client_point(sub_hwnd, int(w * 0.82), int(h * 0.88), fallback_real_mouse=True)
+                    time.sleep(0.4)
                 continue
 
             # 2. AssistReport ("助战设置及刷本类型确认") -> "确认开始" button at bottom-right (se, offset 40,40)
@@ -379,6 +458,9 @@ class BBCWindowController:
                 log.info("自动点击『助战设置及刷本类型确认』-> 确认开始")
                 self.click_tk_client_point(rep_hwnd, max(10, w - 85), max(10, h - 55))
                 time.sleep(0.5)
+                if win32gui.IsWindow(rep_hwnd) and win32gui.IsWindowVisible(rep_hwnd):
+                    self.click_tk_client_point(rep_hwnd, max(10, w - 85), max(10, h - 55), fallback_real_mouse=True)
+                    time.sleep(0.4)
                 return
 
             time.sleep(0.25)
@@ -466,7 +548,7 @@ class BBCSupervisor:
                 stop_event=self._abort_takeover,
                 status_callback=lambda s: setattr(self, "status_text", s),
             )
-            outcome = runner.run_single_handoff(max_minutes=15.0)
+            outcome = runner.run_single_handoff(max_minutes=20.0)
             log.info("单场 AI 接管结束: outcome=%s", outcome)
 
             if outcome == "handed_back" and self.enabled and not self._stop_all.is_set():
@@ -684,7 +766,9 @@ class BBCSupervisor:
                 return
             elif action == "intentional_stop":
                 self.status_text = "BBC 正常结束/停止"
-                log.info("检测到 BBChannel 正常结束弹窗 (%s)，不自动接管。", dlg.title)
+                if getattr(self, "_last_intentional_dlg_hwnd", None) != dlg.hwnd:
+                    self._last_intentional_dlg_hwnd = dlg.hwnd
+                    log.info("检测到 BBChannel 正常结束弹窗 (%s): %s，不自动接管。", dlg.title, dlg.body[:80].replace("\n", " "))
                 time.sleep(2.0)
                 return
 
