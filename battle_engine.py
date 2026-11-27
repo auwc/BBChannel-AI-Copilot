@@ -1081,8 +1081,8 @@ class InterludeRunner:
                 if self._loading_since is None:
                     self._loading_since = now
                 loading_elapsed = now - self._loading_since
-                if loading_elapsed >= 35.0 and self.ai.is_ready:
-                    log.warning("LOADING 界面持续 %.1fs（疑似被半透明错误弹窗遮挡）-> 唤醒 AI 处理", loading_elapsed)
+                if loading_elapsed >= 90.0 and self.ai.is_ready:
+                    log.warning("LOADING 界面持续 %.1fs（疑似被未知半透明弹窗遮挡）-> 唤醒 AI 处理", loading_elapsed)
                     act = self.ai.resolve_unknown_or_menu(
                         screen,
                         "加载界面长时间未完成，可能弹出了半透明错误提示框（如『该支援角色不存在』『退出』『重试』），若有弹窗请点击退出/确定按钮，若纯加载中返回 wait",

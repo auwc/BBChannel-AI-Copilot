@@ -799,8 +799,10 @@ class BBCSupervisor:
         if self.preempt_stuck_s <= 0:
             return None
 
-        # Static-stuck check on blocking screens (also catches direct Interlude list if BBC is in 98-run mode)
-        watch_scenes = (Scene.TEAM_CONFIRM, Scene.ASSIST_SELECT, Scene.UNKNOWN, Scene.LOADING)
+        # Static-stuck check on blocking screens (also catches direct Interlude list if BBC is in 98-run mode).
+        # NOTE: Do NOT watch Scene.LOADING here! Normal FGO Interlude downloads easily take 40~90s on '小贴士',
+        # while '该支援角色不存在。[退出]' over '小贴士' is ALREADY caught instantaneously as Scene.SUPPORT_MISSING (0 Token)!
+        watch_scenes = (Scene.TEAM_CONFIRM, Scene.ASSIST_SELECT, Scene.UNKNOWN)
         if self.interlude_guard:
             watch_scenes = watch_scenes + (Scene.INTERLUDE_MENU,)
 
@@ -811,12 +813,7 @@ class BBCSupervisor:
                 return None
             diff = frame_diff_score(self._peek_last_frame, scr) if self._peek_last_frame is not None else 99.0
             self._peek_last_frame = scr
-            if scene == Scene.LOADING:
-                limit_s = max(self.preempt_stuck_s, 35.0)
-            elif scene == Scene.INTERLUDE_MENU:
-                limit_s = min(self.preempt_stuck_s, 8.0)
-            else:
-                limit_s = self.preempt_stuck_s
+            limit_s = min(self.preempt_stuck_s, 8.0) if scene == Scene.INTERLUDE_MENU else self.preempt_stuck_s
             if diff < 3.5 and (now - self._peek_scene_since) >= limit_s:
                 if scene == Scene.INTERLUDE_MENU and self.interlude_guard:
                     return f"interlude_guard:幕间列表静止({int(now - self._peek_scene_since)}s)"
