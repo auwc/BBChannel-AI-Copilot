@@ -441,13 +441,14 @@ class FGOAIAgent:
             "你的目标：帮玩家持续自动推进并连刷『幕间物语』，跳过剧情、关闭奖励/技能强化/宝具强化/解锁弹窗、"
             "选择未通关且可点击的幕间物语关卡进入，或在列表已无可见关卡时向下滑动列表。\n"
             "严格只输出一个 JSON 对象，坐标一律使用 0~1000 归一化比例坐标：\n"
-            '{"action": "click"|"swipe"|"wait"|"done", "nx": 0~1000整数, "ny": 0~1000整数, "nx2": 整数, "ny2": 整数, "reason": "简短中文原因"}\n'
+            '{"action": "click"|"swipe"|"retreat"|"wait"|"done", "nx": 0~1000整数, "ny": 0~1000整数, "nx2": 整数, "ny2": 整数, "reason": "简短中文原因"}\n'
             "规则：\n"
+            "- 【生死红线】如果画面是全员退场/战斗败北/续关复活弹窗（出现『撤退』『灵脉石』『令咒』『圣晶石』复活选项），严禁点击圣晶石/令咒/灵脉石！必须返回 action='retreat' 并给出左下角『撤退』按钮的 nx, ny 坐标！\n"
             "- 如果画面上所有幕间物语都已通关(CLEAR/已通关)或全部灰色未解锁且滚动条已到底，返回 action='done'。\n"
             "- 如果有剧情对话或过场动画，点击右上角跳过或画面中央推进。\n"
-            "- 如果有奖励/强化成功/关闭弹窗，点击关闭/确定/下一步。\n"
+            "- 如果有奖励/强化成功/关闭弹窗/确定撤退二次确认框，点击关闭/确定/下一步。\n"
             "- 如果是助战列表(含锁定的NPC助战)，点击第一个可用的助战条目。\n"
-            "- 不要点击消耗圣晶石复活或抽卡按钮！"
+            "- 绝对不要点击消耗圣晶石复活或抽卡按钮！"
         )
         user_prompt = f"当前场景上下文：{context_hint}。请判断当前界面并给出下一步最安全的操作 JSON。"
         return self._ask_vlm(system_prompt, user_prompt, screen, tag="nav", add_grid=True)
@@ -487,28 +488,87 @@ class FGOAIAgent:
         return self._ask_vlm(system_prompt, user_prompt, screen, tag="formation", add_grid=True)
 
     # ------------------------------------------------------------------
-    # 3. Hard-Battle Tactical Brain
+    # 3. High-Difficulty Quest Identification & Guide Synthesis
+    # ------------------------------------------------------------------
+    def identify_high_diff_context(
+        self, screen: np.ndarray, recent_quest_hint: str = ""
+    ) -> Dict[str, str]:
+        """Extract servant name, quest title, enemies, and visible gimmick buffs from a failed battle screenshot."""
+        system_prompt = (
+            "你是 FGO 国服攻略检索助手。玩家刚刚在一场高难幕间物语/强化任务中战败，需要你从截图中识别关卡信息以便去 Mooncell Wiki 查攻略。\n"
+            "请结合截图（己方出场从者、敌方名字/职阶/血条/状态图标）和上下文提示，推断该幕间物语所属的从者中文名（Mooncell 标准译名，如『恩奇都』『芝诺比阿』『迦摩』『帕里斯』）。\n"
+            "严格只输出一个 JSON 对象：\n"
+            '{"servant_name": "从者中文名(尽量准确)", "quest_title": "关卡中文名(未知留空)", "enemies": "敌方主要Boss与职阶", "observed_gimmicks": "画面可见的特殊Buff如回避/无敌/战续/耐性/Break血条等"}'
+        )
+        user_prompt = f"此前导航上下文提示：{recent_quest_hint or '无'}\n请识别本场高难幕间的从者名、关卡名与场上敌方机制。"
+        res = self._ask_vlm(system_prompt, user_prompt, screen, tag="guide_id", add_grid=False) or {}
+        return {
+            "servant_name": str(res.get("servant_name", "") or "").strip(),
+            "quest_title": str(res.get("quest_title", "") or "").strip(),
+            "enemies": str(res.get("enemies", "") or "").strip(),
+            "observed_gimmicks": str(res.get("observed_gimmicks", "") or "").strip(),
+        }
+
+    def synthesize_tactical_guide(
+        self,
+        quest_info: Dict[str, str],
+        wiki_text: str,
+        battle_screen: Optional[np.ndarray] = None,
+    ) -> str:
+        """Turn Mooncell wiki enemy/gimmick text + failed battle context into a concise combat cheat-sheet."""
+        system_prompt = (
+            "你是 FGO 高难实战战术教练。玩家刚在这场幕间物语中用常规 3T 机刷轴翻车了一次，现在需要你把 Mooncell Wiki 关卡配置提炼成一份极简、可执行的『逐回合打法要点』，交给战斗 AI 接管重打。\n"
+            "严格只输出一个 JSON 对象：\n"
+            '{"tactical_brief": "不超过350字的中文打法要点，明确写出：1) Boss核心机制/Break效果/特殊胜利条件；2) 优先击杀目标；3) 哪些技能/御主技能(回避/无敌/眩晕/回血)必须留到敌方满气槽放宝具时再用，切勿T1全交；4) 宝具与色卡出卡策略"}'
+        )
+        user_prompt = (
+            f"识别到的关卡信息：{json.dumps(quest_info, ensure_ascii=False)}\n"
+            f"Mooncell Wiki 关卡配置原文：\n{wiki_text[:2200] if wiki_text else '（未查到Wiki原文，请结合你对FGO该幕间机制的知识和截图给出稳健打法）'}\n"
+            "请提炼最直接有效的实战打法要点 JSON。"
+        )
+        if battle_screen is not None:
+            res = self._ask_vlm(system_prompt, user_prompt, battle_screen, tag="guide_plan", add_grid=False) or {}
+        else:
+            # Text-only synthesis fallback using a tiny blank placeholder if no battle screenshot exists
+            blank = np.zeros((90, 160, 3), dtype=np.uint8)
+            res = self._ask_vlm(system_prompt, user_prompt, blank, tag="guide_plan", add_grid=False) or {}
+        brief = str(res.get("tactical_brief", "") or "").strip()
+        if not brief and wiki_text:
+            brief = wiki_text[:600]
+        return brief
+
+    # ------------------------------------------------------------------
+    # 4. Hard-Battle Tactical Brain (with optional Mooncell Walkthrough Brief)
     # ------------------------------------------------------------------
     def decide_battle_turn(
         self,
         screen: np.ndarray,
         state: BattleState,
         cards: Optional[List[CardInfo]] = None,
+        guide_brief: str = "",
     ) -> Optional[Dict[str, Any]]:
+        guide_block = (
+            f"\n\n【本关高难攻略要点（务必严格遵守！）】\n{guide_brief}\n"
+            if guide_brief
+            else ""
+        )
         system_prompt = (
-            "你是 FGO 战斗战术 AI。当前处于幕间物语战斗中（可能存在锁 NPC 助战、Boss 高血量、回避/无敌/蓄力满格等情况）。\n"
-            "请结合截图和结构化状态，决定本回合的战术动作。\n"
+            "你是 FGO 高难战斗战术 AI。当前处于高难/机制幕间物语战斗中（可能存在锁 NPC 助战、单挑、Boss 高血量/Break 血条、回避/无敌/特殊耐性/满气槽宝具等情况）。\n"
+            "请结合截图（仔细看敌方血量、气槽格数、头上 Buff 图标、己方血量与 NP）和结构化状态，决定本回合的最优战术动作。\n"
+            f"{guide_block}"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
             '  "target_enemy": 1或2或3或null (从左到右1~3号敌方目标，null表示不切换),\n'
-            '  "skills": [[技能编号1~9, 己方目标1~3或null], ...], (只选 ready_skills 里的技能)\n'
-            '  "use_np_slots": [1, 2, ...], (本回合要释放宝具的己方位置1~3，留空[]表示本回合保留宝具)\n'
+            '  "skills": [[技能编号1~9, 己方目标1~3或null], ...], (只选 ready_skills 里的技能；若回避/无敌/战续/回血需留给敌方宝具回合，本回合不要交！),\n'
+            '  "master_skills": [[御主技能1~3, 己方目标1~3或null], ...], (可选，敌方气槽满格即将放宝具时可交御主回避/眩晕/回血，平时留空[]),\n'
+            '  "use_np_slots": [1, 2, ...], (本回合要释放宝具的己方位置1~3，留空[]表示本回合保留宝具),\n'
             '  "prefer_color": "B"|"A"|"Q"|"AUTO",\n'
             '  "reason": "简短中文战术说明"\n'
             "}\n"
             "注意：\n"
-            "- 如果敌方存在无敌/回避且我方无贯通，可选择保留宝具。\n"
-            "- 优先集火残血或即将满气槽放宝具的敌人。\n"
+            "- 如果敌方存在无敌/回避且我方无贯通，务必保留宝具（use_np_slots=[]），先平A拖回合或打蓝卡攒NP。\n"
+            "- 如果敌方气槽已满（下回合放宝具），优先开启己方回避/无敌/战续/减气/眩晕等保命技能或御主保命技能！\n"
+            "- 优先集火残血、威胁大或攻略要求先打的敌人。\n"
             "- 只从 ready_skills_1_to_9 中选择技能，不要瞎编未就绪技能。"
         )
         payload: Dict[str, Any] = {"battle_state": state.summary_dict()}

@@ -25,7 +25,11 @@
 5. **直接复用 BBChannel 3T 轴 + 0 Token 自适应补刀**：
    - 常规 3T 战斗直接读取 `../scripts_settings.json`（0 Token 执行技能与宝具顺序）。
    - 遇到锁助战 NP 不够、单挑、或 4 回合以上高血量连战，自动切换本地自适应规则（动态处理技能选人弹窗、无监督头像聚类打 Brave Chain），实战 14 回合连战全程 0 Token 过关。
-6. **极低成本 + 硬预算熔断**：
+6. **高难幕间失败自动查 Mooncell 攻略 + AI 逐回合战术接管（`guide_lookup.py`）**：
+   - 遇到带特殊机制的高难幕间（无敌/回避/Break 血条/单挑等）常规轴翻车时：**严禁消耗圣晶石/令咒复活**，自动点「撤退」。
+   - 自动识别从者与关卡名，实时请求 **Mooncell FGO Wiki (`fgo.wiki`)** 拉取 `<从者名>/从者任务` 的精确敌方配置与机制说明（本地缓存于 `debug_logs/guide_cache.json`），提炼成实战要点。
+   - 重打时自动从 **第 1 回合** 切换为 **攻略驱动的 AI 逐回合战术指挥**（集火目标、留回避/无敌/御主技能抗宝具、破无敌后再开宝具），通关后自动恢复 0 Token 机刷；若连续失败达上限（`max_fail_retries: 2`）则自动暂停防止死循环。
+7. **极低成本 + 硬预算熔断**：
    - 实测使用 `deepseek-flash` 视觉模型：**每通关 1 场幕间战斗平均仅消耗 ¥0.004（不到半分钱）**。
    - 内置实时 Token 计费与历史账单（`debug_logs/usage_history.jsonl`），支持 `max_budget`（默认 `¥2.0`）硬上限，触达自动熔断暂停。
 
@@ -163,8 +167,9 @@ python main.py --check
 | `python main.py --no-ai` | 纯本地无 AI 模式（0 API 消耗，兼容锁 NPC 助战与自适应出卡） |
 | `python main.py --dry-run` | 只识图并打印计划操作，不实际点击（适合调试） |
 | `python main.py --max-quests 10` | 刷满 10 场自动停止 |
+| `python main.py --tactical 恩奇都` | 预先拉取指定从者的 Mooncell 攻略，直接从 T1 启用高难 AI 战术接管 |
 | `python main.py --usage` | 查看历史累计 Token 消耗与预估费用 |
-| `python test_suite.py` | 运行全部 11 项离线单元测试（验证环境与模板完整） |
+| `python test_suite.py` | 运行全部 14 项离线单元测试（验证环境与模板完整） |
 
 随时在黑框按 **`Ctrl+C`** 可安全停止。
 

@@ -14,6 +14,7 @@ import numpy as np
 from ai_agent import FGOAIAgent
 from config import APP_DIR, AppConfig
 from device import BaseDevice
+from guide_lookup import MooncellGuideClient
 from vision import (
     BTN_APPLE_CLOSE,
     BTN_APPLE_DECIDE,
@@ -157,6 +158,8 @@ class AdaptiveBattleEngine:
         self.wave_turn = 0  # 0-indexed turn within current wave (matches BBC's roundX_turnY)
         self._bbc_fallback = False
         self._master_used: List[bool] = [False, False, False]
+        self.tactical_guide_brief: str = ""
+        self.tactical_quest_name: str = ""
 
     def reset_battle(self) -> None:
         self.turn_count = 0
@@ -164,6 +167,20 @@ class AdaptiveBattleEngine:
         self.wave_turn = 0
         self._bbc_fallback = False
         self._master_used = [False, False, False]
+
+    def activate_tactical_mode(self, quest_name: str, guide_brief: str) -> None:
+        """Enable Turn-1 VLM Tactical AI powered by a Mooncell walkthrough for a high-difficulty retry."""
+        self.tactical_quest_name = quest_name or "高难幕间"
+        self.tactical_guide_brief = guide_brief.strip()
+        log.warning("🧠 已为高难关卡 [%s] 启用攻略驱动的 AI 逐回合战术接管！", self.tactical_quest_name)
+        if self.tactical_guide_brief:
+            log.info("📋 战术攻略要点:\n%s", self.tactical_guide_brief)
+
+    def clear_tactical_mode(self) -> None:
+        if self.tactical_guide_brief:
+            log.info("🏆 高难关卡 [%s] 战术接管结束，恢复 0 Token 常规机刷模式。", self.tactical_quest_name)
+        self.tactical_guide_brief = ""
+        self.tactical_quest_name = ""
 
     def _choose_target_slot(self, alive: Sequence[bool], np_values: Sequence[int], preferred_slot: Optional[int] = None) -> int:
         """Pick an alive frontline slot (1..3) to receive a single-target buff/charge."""
@@ -384,12 +401,14 @@ class AdaptiveBattleEngine:
                  [i + 1 for i, ok in enumerate(state.skills_ready) if ok])
 
         ai_plan: Optional[dict] = None
-        if (
-            self.ai.is_ready
-            and self.cfg.ai.battle_ai_from_turn > 0
-            and self.turn_count >= self.cfg.ai.battle_ai_from_turn
+        use_tactical_ai = bool(self.tactical_guide_brief)
+        if self.ai.is_ready and (
+            use_tactical_ai
+            or (self.cfg.ai.battle_ai_from_turn > 0 and self.turn_count >= self.cfg.ai.battle_ai_from_turn)
         ):
-            ai_plan = self.ai.decide_battle_turn(screen, state)
+            ai_plan = self.ai.decide_battle_turn(screen, state, guide_brief=self.tactical_guide_brief)
+            if ai_plan and ai_plan.get("reason"):
+                log.info("🧠 [AI高难战术 T%d] %s", self.turn_count, ai_plan.get("reason"))
 
         # 1. Optional enemy targeting from AI
         if ai_plan and ai_plan.get("target_enemy") in (1, 2, 3):
@@ -411,6 +430,18 @@ class AdaptiveBattleEngine:
                     continue
                 if 1 <= sk <= 9 and state.skills_ready[sk - 1]:
                     self._cast_single_skill(sk, state.alive, state.np_values, explicit_target=tgt)
+            # Optional Master Skills commanded by Tactical AI (e.g., Evade / Stun / Heal on Boss NP turn!)
+            if isinstance(ai_plan.get("master_skills"), list):
+                for mitem in ai_plan["master_skills"]:
+                    if isinstance(mitem, list) and len(mitem) >= 1:
+                        ms_idx = int(mitem[0])
+                        mtgt = int(mitem[1]) if len(mitem) >= 2 and mitem[1] in (1, 2, 3) else None
+                    elif isinstance(mitem, int):
+                        ms_idx, mtgt = mitem, None
+                    else:
+                        continue
+                    if 1 <= ms_idx <= 3:
+                        self._cast_master_skill_bbc(9 + ms_idx, [mtgt] if mtgt else [], state)
         else:
             used_bbc, scripted_nps = self._run_bbc_turn_skills(state)
             if not used_bbc:
@@ -563,6 +594,7 @@ class InterludeRunner:
         self.stop_event = stop_event
         self.status_callback = status_callback
         self.battle = AdaptiveBattleEngine(device, vision, ai, cfg)
+        self.guide_client = MooncellGuideClient(wiki_api=cfg.gameplay.guide_wiki_url)
         self.completed_quests = 0
         self._unknown_since: Optional[float] = None
         self._static_since: Optional[float] = None
@@ -575,6 +607,66 @@ class InterludeRunner:
         self._team_confirm_streak = 0
         self._assist_streak = 0
         self._stage_quest_attempts = 0
+        self._last_battle_screen: Optional[np.ndarray] = None
+        self._current_quest_hint: str = ""
+        self._quest_fail_count: int = 0
+        self._high_diff_paused: bool = False
+
+    def preload_tactical_guide(self, servant_name: str, quest_title: str = "") -> str:
+        """Manually fetch a Mooncell guide and activate Turn-1 Tactical AI for a known high-difficulty quest."""
+        wiki_text = self.guide_client.lookup_interlude_guide(servant_name=servant_name, quest_title=quest_title)
+        quest_info = {"servant_name": servant_name, "quest_title": quest_title}
+        if self.ai.is_ready:
+            brief = self.ai.synthesize_tactical_guide(quest_info, wiki_text, battle_screen=None)
+        else:
+            brief = wiki_text[:800]
+        label = quest_title or servant_name or "高难幕间"
+        if brief:
+            self.battle.activate_tactical_mode(label, brief)
+        return brief
+
+    def _on_battle_defeat(self, current_screen: np.ndarray) -> bool:
+        """Handle battle wipe/retreat: NEVER spend SQ, look up Mooncell walkthrough, and activate Tactical AI.
+
+        Returns True to continue retrying with Tactical AI, or False if max_fail_retries exceeded.
+        """
+        self._in_battle = False
+        self._quest_fail_count += 1
+        max_retries = max(1, int(self.cfg.gameplay.max_fail_retries))
+        log.warning("💀 检测到高难幕间战败撤退！（当前关卡第 %d/%d 次失败）", self._quest_fail_count, max_retries)
+
+        if self._quest_fail_count > max_retries:
+            self._high_diff_paused = True
+            self._emit_status("高难多次失败已暂停(看日志)")
+            log.error(
+                "⛔ 高难关卡已连续失败 %d 次（达到上限 %d），停止自动重试以免反复翻车！"
+                "请查看上方 Mooncell 攻略要点手动微调配队后再继续。",
+                self._quest_fail_count,
+                max_retries,
+            )
+            return False
+
+        if not self.cfg.gameplay.high_diff_guide_on_fail or not self.ai.is_ready:
+            return True
+
+        self._emit_status("高难翻车 -> 查 Mooncell 攻略中...")
+        ref_screen = self._last_battle_screen if self._last_battle_screen is not None else current_screen
+        quest_info = self.ai.identify_high_diff_context(ref_screen, recent_quest_hint=self._current_quest_hint)
+        servant_name = quest_info.get("servant_name", "")
+        quest_title = quest_info.get("quest_title", "")
+        log.info("🔍 识别高难关卡信息: %s", quest_info)
+
+        wiki_text = self.guide_client.lookup_interlude_guide(servant_name=servant_name, quest_title=quest_title)
+        tactical_brief = self.ai.synthesize_tactical_guide(quest_info, wiki_text, battle_screen=ref_screen)
+        if not tactical_brief:
+            tactical_brief = (
+                f"本关此前常规机刷失败一次（{quest_info.get('observed_gimmicks', '存在高难机制')}）。"
+                "请逐回合观察敌方气槽和头上回避/无敌图标，留好回避/无敌/御主技能应对敌方宝具，避免盲交技能。"
+            )
+        label = quest_title or servant_name or "高难幕间"
+        self.battle.activate_tactical_mode(label, tactical_brief)
+        self._emit_status(f"已查攻略: {label[:8]} 重打中")
+        return True
 
     def _emit_status(self, text: str) -> None:
         if self.status_callback:
@@ -657,17 +749,33 @@ class InterludeRunner:
         self.device.touch_rect(BTN_APPLE_CLOSE, delay=0.4)
         return False
 
-    def _handle_ai_action(self, action_obj: Optional[Dict]) -> bool:
-        """Execute a structured action returned by VLM (supports discrete formation actions + 1080p clicks).
-        Returns False if runner should stop ('done' or 'give_up').
+    def _handle_ai_action(self, action_obj: Optional[Dict], current_screen: Optional[np.ndarray] = None) -> bool:
+        """Execute a structured action returned by VLM (supports discrete formation actions + retreat + 1080p clicks).
+        Returns False if runner should stop ('done', 'give_up', or 'high_diff_paused').
         """
         if not action_obj:
             return True
         act = str(action_obj.get("action", "wait")).lower().strip()
-        reason = action_obj.get("reason", "")
+        reason = str(action_obj.get("reason", "") or "")
+        if any(k in reason for k in ("幕间", "关卡", "Interlude", "强化")):
+            self._current_quest_hint = reason
+
         if act in ("done", "give_up"):
             log.info("[AI] 结束信号 (%s): %s", act, reason)
             return False
+
+        # Battle defeat / retreat handling (NEVER spend Saint Quartz!)
+        is_retreat = (act == "retreat") or (
+            self._in_battle and act == "click" and any(k in reason for k in ("撤退", "败北", "全员退场", "不复活"))
+        )
+        if is_retreat:
+            x = int(action_obj.get("x", 560) or 560)
+            y = int(action_obj.get("y", 860) or 860)
+            log.warning("[AI] 战斗败北 -> 点击『撤退』(%d, %d)（绝不消耗圣晶石复活）— %s", x, y, reason)
+            self.device.touch(x, y, delay=1.2)
+            scr_for_guide = current_screen if current_screen is not None else self.device.snapshot()
+            return self._on_battle_defeat(scr_for_guide)
+
         if act == "start":
             log.info("[AI] 编制限制已满足，点击『开始任务』: %s", reason)
             self._resolving_formation = False
@@ -756,7 +864,8 @@ class InterludeRunner:
             # Assist Select / Team Confirm / Loading / Battle (NOT Interlude Menu or gotoStage!).
             # When interlude_guard=True, NEVER hand back on RUN_AGAIN (that means a Free Quest!);
             # close RUN_AGAIN first, navigate to the next real Interlude, and hand back at ASSIST_SELECT!
-            if handoff_single and not self._in_battle and not self._resolving_formation:
+            # Do NOT hand back while tactical_guide_brief is active (retrying a failed high-difficulty boss!)
+            if handoff_single and not self._in_battle and not self._resolving_formation and not self.battle.tactical_guide_brief:
                 finished_one = (self.completed_quests >= 1) or self._saw_story_or_battle
                 ready_for_handback = finished_one or (handback_on_next_assist and nav_acted)
                 handback_scenes = (Scene.ASSIST_SELECT,) if interlude_guard else (Scene.ASSIST_SELECT, Scene.RUN_AGAIN)
@@ -869,7 +978,9 @@ class InterludeRunner:
             elif scene == Scene.BATTLE_MAIN:
                 self._in_battle = True
                 self._saw_story_or_battle = True
-                self._emit_status(f"AI接管中: 战斗T{self.battle.turn_count + 1}")
+                self._last_battle_screen = screen
+                mode_tag = "高难AI战术" if self.battle.tactical_guide_brief else "AI接管中"
+                self._emit_status(f"{mode_tag}: 战斗T{self.battle.turn_count + 1}")
                 self.battle.execute_battle_turn(screen)
 
             elif scene == Scene.BATTLE_CARDS:
@@ -881,6 +992,9 @@ class InterludeRunner:
                 if self._in_battle:
                     self._in_battle = False
                     self.completed_quests += 1
+                    self._quest_fail_count = 0
+                    if self.battle.tactical_guide_brief:
+                        self.battle.clear_tactical_mode()
                     if per_quest_timeout_s is not None:
                         deadline = time.time() + per_quest_timeout_s
                     log.info("🎉 战斗结束！累计完成：%d 场", self.completed_quests)
@@ -1002,11 +1116,14 @@ class InterludeRunner:
                 if self.ai.is_ready and static_elapsed >= self.cfg.ai.stuck_seconds_for_ai:
                     log.info("画面真正静止未知已持续 %.1fs (diff=%.2f) -> 唤醒 VLM 视觉脱困", static_elapsed, diff)
                     hint = (
-                        "画面已静止不动数秒且未命中常规模板，可能遇到强化解锁弹窗、奖励弹窗、纯剧情对话或幕间列表"
+                        "画面已静止不动数秒且未命中常规模板，可能遇到全员退场/撤退续关弹窗（严禁点圣晶石，返回retreat点撤退）、"
+                        "强化解锁弹窗、奖励弹窗、纯剧情对话或幕间列表"
                     )
                     act = self.ai.resolve_unknown_or_menu(screen, hint)
                     self._static_since = time.time()
-                    if not self._handle_ai_action(act):
+                    if not self._handle_ai_action(act, current_screen=screen):
+                        if self._high_diff_paused:
+                            return "high_diff_paused"
                         break
                 else:
                     # Only lightly tap to advance post-battle/dialog animations when NOT mid-battle-animation

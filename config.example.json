@@ -33,6 +33,9 @@
         "burst_all_np": true,
         "decline_friend_request": true,
         "interlude_guard": true,
+        "high_diff_guide_on_fail": true,
+        "guide_wiki_url": "https://fgo.wiki/api.php",
+        "max_fail_retries": 2,
         "loop_interval": 0.6
     },
     "ai": {

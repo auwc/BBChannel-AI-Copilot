@@ -384,6 +384,72 @@ class TestAIInterlude(unittest.TestCase):
             assert img is not None
             self.assertEqual(classify_stage_top_quest(img), "free_quest")
 
+    def test_high_diff_mooncell_parser_and_defeat_tactical_retry(self) -> None:
+        from guide_lookup import clean_wikitext, extract_matching_quest_section
+
+        sample_wiki = (
+            "[[分类:幕间物语关卡]]\n"
+            "==幕间物语==\n"
+            "===幕间物语1===\n"
+            "{{关卡配置\n"
+            "|名称cn=由神创造，由人编织，回归泥土 Ⅰ\n"
+            "|二2敌人2={{敌人3|伊什塔尔||弓|90|153615}}\n"
+            "|二战斗效果=[[伊什塔尔]]登场时发动技能'''我才没有死要面子啦！'''<br/>自身攻击力提升50%(5回合)\n"
+            "}}\n"
+            "===幕间物语2===\n"
+            "{{关卡配置\n"
+            "|名称cn=由神创造，由人编织，回归泥土 Ⅱ\n"
+            "|一1敌人1={{敌人2|恩奇都|虚影|枪|90|250000}}\n"
+            "|一战斗效果=开场赋予自身无敌(3次)\n"
+            "}}\n"
+        )
+        sec = extract_matching_quest_section(sample_wiki, quest_title="由神创造，由人编织，回归泥土 Ⅱ")
+        self.assertIn("无敌(3次)", sec)
+        self.assertIn("恩奇都(虚影)", sec)
+        self.assertNotIn("我才没有死要面子啦", sec)
+        self.assertNotIn("{{敌人", clean_wikitext(sample_wiki))
+
+        # Test defeat -> retreat -> Mooncell guide lookup -> Tactical AI Turn 1 -> max_fail_retries pause
+        dev = MockDevice([np.zeros((1080, 1920, 3), dtype=np.uint8)])
+
+        class FakeGuideAI:
+            is_ready = True
+            def __init__(self):
+                self.battle_guides_received: List[str] = []
+            def identify_high_diff_context(self, screen, recent_quest_hint=""):
+                return {"servant_name": "恩奇都", "quest_title": "由神创造，由人编织，回归泥土 Ⅱ", "enemies": "恩奇都", "observed_gimmicks": "无敌3次"}
+            def synthesize_tactical_guide(self, quest_info, wiki_text, battle_screen=None):
+                return "敌方有3次无敌，前3下平A破无敌再开宝具，留回避防满气槽。"
+            def decide_battle_turn(self, screen, state, cards=None, guide_brief=""):
+                self.battle_guides_received.append(guide_brief)
+                return {"target_enemy": 1, "skills": [], "master_skills": [], "use_np_slots": [], "prefer_color": "A", "reason": "先平A破无敌"}
+
+        fake_ai = FakeGuideAI()
+        self.cfg.gameplay.high_diff_guide_on_fail = True
+        self.cfg.gameplay.max_fail_retries = 1
+        runner = InterludeRunner(dev, self.vision, fake_ai, self.cfg)
+        runner.guide_client.lookup_interlude_guide = lambda servant_name="", quest_title="": sec
+        runner._in_battle = True
+
+        # 1st defeat -> clicks retreat, fetches guide, activates tactical mode, continues retrying
+        cont = runner._handle_ai_action({"action": "retreat", "x": 560, "y": 860, "reason": "全员退场点击撤退"})
+        self.assertTrue(cont)
+        self.assertEqual(runner._quest_fail_count, 1)
+        self.assertIn("无敌", runner.battle.tactical_guide_brief)
+
+        # Next battle turn uses Tactical AI with the guide brief even when battle_ai_from_turn == 0
+        self.cfg.ai.battle_ai_from_turn = 0
+        battle_scr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        runner.battle.execute_battle_turn(battle_scr)
+        self.assertEqual(len(fake_ai.battle_guides_received), 1)
+        self.assertIn("无敌", fake_ai.battle_guides_received[0])
+
+        # 2nd defeat exceeds max_fail_retries=1 -> pauses cleanly!
+        runner._in_battle = True
+        cont2 = runner._handle_ai_action({"action": "retreat", "x": 560, "y": 860, "reason": "再次战败撤退"})
+        self.assertFalse(cont2)
+        self.assertTrue(runner._high_diff_paused)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

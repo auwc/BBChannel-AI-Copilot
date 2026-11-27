@@ -87,6 +87,11 @@ class GameplayConfig:
     # Interlude anti-Free-Quest guard: intercepts RUN_AGAIN ("连续出击") & chapter stage maps
     # so BBChannel never accidentally farms normal Free Quests in a loop while clearing Interludes
     interlude_guard: bool = True
+    # High-difficulty Interlude guide lookup: after failing a battle once (retreat, NEVER spend SQ!),
+    # fetch Mooncell (fgo.wiki) walkthrough & switch to turn-by-turn Tactical AI for that quest
+    high_diff_guide_on_fail: bool = True
+    guide_wiki_url: str = "https://fgo.wiki/api.php"
+    max_fail_retries: int = 2
     loop_interval: float = 0.6
 
 
@@ -171,6 +176,9 @@ def save_default_config(path: Path) -> None:
             "burst_all_np": cfg.gameplay.burst_all_np,
             "decline_friend_request": cfg.gameplay.decline_friend_request,
             "interlude_guard": cfg.gameplay.interlude_guard,
+            "high_diff_guide_on_fail": cfg.gameplay.high_diff_guide_on_fail,
+            "guide_wiki_url": cfg.gameplay.guide_wiki_url,
+            "max_fail_retries": cfg.gameplay.max_fail_retries,
             "loop_interval": cfg.gameplay.loop_interval,
         },
         "ai": {

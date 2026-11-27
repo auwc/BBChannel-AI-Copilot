@@ -642,6 +642,8 @@ class BBCSupervisor:
 
             if outcome == "handed_back" and self.enabled and not self._stop_all.is_set():
                 self._resume_bbc_native()
+            elif outcome == "high_diff_paused":
+                self.status_text = "高难多次失败已暂停(看攻略)"
             else:
                 self.status_text = "AI接管已停止" if outcome == "stopped" else f"接管结束({outcome})"
         except Exception as e:

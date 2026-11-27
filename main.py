@@ -46,6 +46,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--check", action="store_true", help="测试连接：截取一帧画面保存到 test_screen.png 并打印当前识别结果")
     p.add_argument("--usage", action="store_true", help="查看历史累计 Token 消耗与预估费用（不连接模拟器）")
     p.add_argument("--max-quests", type=int, default=-1, help="最大完成战斗场数（0=不限）")
+    p.add_argument("--tactical", type=str, default="", help="手动指定高难幕间从者名（如 '恩奇都'），预先拉取 Mooncell 攻略并从 T1 启用 AI 战术接管")
     p.add_argument("-v", "--verbose", action="store_true", help="输出详细调试日志")
     return p.parse_args()
 
@@ -95,6 +96,8 @@ def main() -> int:
             return 0
 
         runner = InterludeRunner(device, vision, ai, cfg)
+        if args.tactical:
+            runner.preload_tactical_guide(args.tactical)
         runner.run()
         return 0
     except KeyboardInterrupt:
