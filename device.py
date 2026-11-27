@@ -285,40 +285,62 @@ class MuMuDevice(BaseDevice):
         raise FileNotFoundError(f"在 {self.install_path} 下未找到 external_renderer_ipc.dll")
 
     def connect(self) -> None:
-        dll_path = self._find_dll()
-        log.info("加载 MuMu 高速 IPC DLL: %s", dll_path)
-        dll = ctypes.CDLL(str(dll_path))
-        dll.nemu_connect.argtypes = [ctypes.c_wchar_p, ctypes.c_int]
-        dll.nemu_connect.restype = ctypes.c_int
-        dll.nemu_disconnect.argtypes = [ctypes.c_int]
-        dll.nemu_get_display_id.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
-        dll.nemu_get_display_id.restype = ctypes.c_int
-        dll.nemu_capture_display.argtypes = [
-            ctypes.c_int, ctypes.c_uint, ctypes.c_int,
-            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.c_void_p,
-        ]
-        dll.nemu_capture_display.restype = ctypes.c_int
-        dll.nemu_input_event_touch_down.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        dll.nemu_input_event_touch_up.argtypes = [ctypes.c_int, ctypes.c_int]
+        if self._dll is None:
+            dll_path = self._find_dll()
+            log.info("加载 MuMu 高速 IPC DLL: %s", dll_path)
+            dll = ctypes.CDLL(str(dll_path))
+            dll.nemu_connect.argtypes = [ctypes.c_wchar_p, ctypes.c_int]
+            dll.nemu_connect.restype = ctypes.c_int
+            dll.nemu_disconnect.argtypes = [ctypes.c_int]
+            dll.nemu_get_display_id.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+            dll.nemu_get_display_id.restype = ctypes.c_int
+            dll.nemu_capture_display.argtypes = [
+                ctypes.c_int, ctypes.c_uint, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.c_void_p,
+            ]
+            dll.nemu_capture_display.restype = ctypes.c_int
+            dll.nemu_input_event_touch_down.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            dll.nemu_input_event_touch_down.restype = ctypes.c_int
+            dll.nemu_input_event_touch_up.argtypes = [ctypes.c_int, ctypes.c_int]
+            dll.nemu_input_event_touch_up.restype = ctypes.c_int
+            self._dll = dll
+        self._bind_handle_and_buffer()
 
+    def _bind_handle_and_buffer(self) -> None:
+        assert self._dll is not None
+        dll = self._dll
+        self.close()
         handle = dll.nemu_connect(str(self.install_path), self.emulator_index)
         if handle == 0:
             raise RuntimeError(f"MuMu nemu_connect 失败 (path={self.install_path}, index={self.emulator_index})")
-        self._dll = dll
         self._handle = handle
-        did = dll.nemu_get_display_id(handle, self.pkg.encode("utf-8"), 0)
-        self._display_id = did if did >= 0 else 0
 
-        # Query framebuffer dimensions
-        ret = dll.nemu_capture_display(
-            self._handle, self._display_id, 0, ctypes.byref(self._w), ctypes.byref(self._h), None
-        )
-        if ret != 0 or self._w.value <= 0 or self._h.value <= 0:
+        did = dll.nemu_get_display_id(handle, self.pkg.encode("utf-8"), 0)
+        cand_ids = [did, 0] if did > 0 else [0]
+        bound_did: Optional[int] = None
+        for cid in cand_ids:
+            self._w = ctypes.c_int(0)
+            self._h = ctypes.c_int(0)
+            ret = dll.nemu_capture_display(
+                self._handle, cid, 0, ctypes.byref(self._w), ctypes.byref(self._h), None
+            )
+            if ret == 0 and self._w.value > 0 and self._h.value > 0:
+                bound_did = cid
+                break
+        if bound_did is None:
+            self.close()
             raise RuntimeError("MuMu nemu_capture_display 查询分辨率失败")
+
+        self._display_id = bound_did
         self._buf_size = self._w.value * self._h.value * 4
         self._buf = (ctypes.c_ubyte * self._buf_size)()
         self.mapper = CoordMapper(self._w.value, self._h.value)
         log.info("MuMu IPC 连接成功: handle=%d display=%d %dx%d", handle, self._display_id, self._w.value, self._h.value)
+
+    def reconnect(self) -> None:
+        """Tear down stale RPC handle (e.g. after MuMu/tab restart, rpc error 1722) and reconnect."""
+        log.warning("🔄 MuMu IPC 句柄已失效（模拟器或游戏标签可能重启），正在自动重连...")
+        self.connect()
 
     def raw_snapshot(self) -> np.ndarray:
         assert self._dll is not None and self._buf is not None
@@ -327,7 +349,26 @@ class MuMuDevice(BaseDevice):
             ctypes.byref(self._w), ctypes.byref(self._h), self._buf
         )
         if ret != 0:
-            raise RuntimeError(f"MuMu 截屏失败 (ret={ret})")
+            # RPC error 1722 / stale handle after MuMu or app-tab restart -> auto-reconnect once
+            self.reconnect()
+            assert self._buf is not None
+            ret = self._dll.nemu_capture_display(
+                self._handle, self._display_id, self._buf_size,
+                ctypes.byref(self._w), ctypes.byref(self._h), self._buf
+            )
+            if ret != 0:
+                raise RuntimeError(f"MuMu 截屏失败 (ret={ret})")
+        needed = self._w.value * self._h.value * 4
+        if needed > 0 and needed != self._buf_size:
+            self._buf_size = needed
+            self._buf = (ctypes.c_ubyte * self._buf_size)()
+            self.mapper = CoordMapper(self._w.value, self._h.value)
+            ret = self._dll.nemu_capture_display(
+                self._handle, self._display_id, self._buf_size,
+                ctypes.byref(self._w), ctypes.byref(self._h), self._buf
+            )
+            if ret != 0:
+                raise RuntimeError(f"MuMu 分辨率变更后截屏失败 (ret={ret})")
         rgba = np.frombuffer(self._buf, dtype=np.uint8).reshape((self._h.value, self._w.value, 4))
         # MuMu returns bottom-up RGBA
         bgr = cv2.cvtColor(np.flipud(rgba), cv2.COLOR_RGBA2BGR)
@@ -335,14 +376,20 @@ class MuMuDevice(BaseDevice):
 
     def raw_touch(self, x: int, y: int) -> None:
         assert self._dll is not None
-        self._dll.nemu_input_event_touch_down(self._handle, self._display_id, x, y)
+        ret = self._dll.nemu_input_event_touch_down(self._handle, self._display_id, x, y)
+        if ret != 0:
+            self.reconnect()
+            self._dll.nemu_input_event_touch_down(self._handle, self._display_id, x, y)
         time.sleep(0.03)
         self._dll.nemu_input_event_touch_up(self._handle, self._display_id)
 
     def raw_swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 350) -> None:
         assert self._dll is not None
         steps = max(5, duration_ms // 25)
-        self._dll.nemu_input_event_touch_down(self._handle, self._display_id, x1, y1)
+        ret = self._dll.nemu_input_event_touch_down(self._handle, self._display_id, x1, y1)
+        if ret != 0:
+            self.reconnect()
+            self._dll.nemu_input_event_touch_down(self._handle, self._display_id, x1, y1)
         for i in range(1, steps + 1):
             t = i / steps
             cx = int(round(x1 + (x2 - x1) * t))

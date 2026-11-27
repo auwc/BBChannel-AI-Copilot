@@ -517,6 +517,55 @@ class TestAIInterlude(unittest.TestCase):
             self.assertEqual(res[0], "direct")
             self.assertLess(res[1][1], 420)
 
+    def test_mumu_ipc_auto_reconnect_on_rpc_error(self) -> None:
+        import ctypes
+        from device import MuMuDevice
+
+        class FakeMuMuDll:
+            def __init__(self) -> None:
+                self.next_handle = 1
+                self.stale_handles: set = set()
+                self.disconnected: List[int] = []
+
+            def nemu_connect(self, _path: str, _idx: int) -> int:
+                h = self.next_handle
+                self.next_handle += 1
+                return h
+
+            def nemu_disconnect(self, h: int) -> None:
+                self.disconnected.append(h)
+
+            def nemu_get_display_id(self, _h: int, _pkg: bytes, _flag: int) -> int:
+                return 0
+
+            def nemu_capture_display(self, h: int, _did: int, buf_size: int, w_ptr, h_ptr, buf) -> int:
+                if h in self.stale_handles:
+                    return 1  # simulate RPC 1722 stale handle
+                w_ptr._obj.value = 16
+                h_ptr._obj.value = 8
+                if buf_size > 0 and buf is not None:
+                    ctypes.memset(buf, 128, buf_size)
+                return 0
+
+            def nemu_input_event_touch_down(self, h: int, _did: int, _x: int, _y: int) -> int:
+                return 1 if h in self.stale_handles else 0
+
+            def nemu_input_event_touch_up(self, _h: int, _did: int) -> int:
+                return 0
+
+        dev = MuMuDevice(install_path=".", emulator_index=0)
+        fake = FakeMuMuDll()
+        dev._dll = fake
+        dev._bind_handle_and_buffer()
+        self.assertEqual(dev._handle, 1)
+
+        # Simulate MuMu restart making handle 1 return rpc error 1722 (ret=1)
+        fake.stale_handles.add(1)
+        frame = dev.raw_snapshot()
+        self.assertEqual(frame.shape, (8, 16, 3))
+        self.assertEqual(dev._handle, 2)
+        self.assertIn(1, fake.disconnected)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

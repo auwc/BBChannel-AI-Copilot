@@ -604,6 +604,15 @@ class BBCSupervisor:
             self.device = create_device(self.cfg, dry_run=False)
         return self.device
 
+    def _reset_device(self) -> None:
+        """Drop stale MuMu IPC / ADB handle so the next takeover reconnects cleanly (or falls back to ADB)."""
+        if self.device is not None:
+            try:
+                self.device.close()
+            except Exception:
+                pass
+            self.device = None
+
     def _run_takeover_and_resume(
         self,
         bbc_pid: int,
@@ -657,7 +666,8 @@ class BBCSupervisor:
                 self.status_text = "AI接管已停止" if outcome == "stopped" else f"接管结束({outcome})"
         except Exception as e:
             log.exception("AI 接管过程发生异常: %s", e)
-            self.status_text = "接管异常(看日志)"
+            self._reset_device()
+            self.status_text = "接管异常(已重置连接)"
         finally:
             self._peek_scene_since = None
             self._peek_last_frame = None
@@ -790,6 +800,7 @@ class BBCSupervisor:
             dev = self._ensure_device()
             scr = dev.snapshot()
         except Exception:
+            self._reset_device()
             return None
 
         scene, _ = self.vision.detect_scene(scr)
