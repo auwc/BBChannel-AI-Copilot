@@ -412,6 +412,68 @@ class VisionEngine:
             return Scene.LOADING, MatchResult(True, 1.0)
         return Scene.UNKNOWN, MatchResult(False, 0.0)
 
+    def find_topmost_interlude_entry(self, screen: np.ndarray) -> Optional[Tuple[str, Tuple[int, int]]]:
+        """Locate the topmost playable Interlude card on the '幕间物语' master list (0 Token).
+
+        Strictly scans top-to-bottom so Slot 0 (direct-enter AP quest) is NEVER skipped in favor of
+        a lower Slot 1/2 '前往故事的舞台' (gotoStage.png) or a higher-scoring AP.png template match.
+
+        Returns:
+          - ("direct", (x, y)): topmost brown card with AP.png inside it
+          - ("goto_stage", (x, y)): topmost brown card with gotoStage.png inside it
+          - None: not on the Interlude master list (e.g. Terminal, 主线记录, Chapter Stage, locked list)
+        """
+        if screen is None or screen.ndim != 3:
+            return None
+        if screen.shape[0] != 1080 or screen.shape[1] != 1920:
+            screen = cv2.resize(screen, (1920, 1080), interpolation=cv2.INTER_AREA)
+
+        # Chapter stages (with top-left '前往幕间物语') are handled separately by classify_stage_top_quest
+        if self.match(screen, self.ipath("gotoInterlude.png"), roi=(0, 80, 360, 320), threshold=0.75).found:
+            return None
+
+        # Scan right-hand quest list for contiguous warm-brown Interlude header bands (height >= 45px)
+        hdr_strip = screen[:, 1150:1620]
+        hsv = cv2.cvtColor(hdr_strip, cv2.COLOR_BGR2HSV)
+        h, s, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+        b_ch = hdr_strip[:, :, 0].astype(np.int16)
+        r_ch = hdr_strip[:, :, 2].astype(np.int16)
+        brown_px = (h >= 6) & (h <= 28) & (s >= 22) & (val >= 65) & ((r_ch - b_ch) >= 16)
+        row_ratio = np.mean(brown_px, axis=1)
+
+        bands: List[Tuple[int, int]] = []
+        run_start: Optional[int] = None
+        for y in range(150, 820):
+            if row_ratio[y] >= 0.45:
+                if run_start is None:
+                    run_start = y
+            else:
+                if run_start is not None:
+                    if y - run_start >= 45:
+                        bands.append((run_start, y))
+                    run_start = None
+        if run_start is not None and 820 - run_start >= 45:
+            bands.append((run_start, 820))
+
+        for y1, _y2 in bands:
+            m_gs = self.match(
+                screen,
+                self.ipath("gotoStage.png"),
+                roi=(1020, max(120, y1 - 10), 1750, min(1000, y1 + 230)),
+                threshold=0.72,
+            )
+            if m_gs.found:
+                return ("goto_stage", m_gs.center)
+            m_ap = self.match(
+                screen,
+                self.bpath("AP.png"),
+                roi=(1110, y1 + 65, 1300, min(1025, y1 + 235)),
+                threshold=0.58,
+            )
+            if m_ap.found:
+                return ("direct", (1400, min(y1 + 100, 900)))
+        return None
+
     # ------------------------------------------------------------------
     # Battle Main Screen Perception
     # ------------------------------------------------------------------

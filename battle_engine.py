@@ -1031,13 +1031,18 @@ class InterludeRunner:
                     break
 
             elif scene == Scene.INTERLUDE_GOTO_STAGE:
-                # On the Interlude master list ("前往故事的舞台"):
-                # Match the topmost visible Interlude banner (y=130..540 first, else full list)
-                m_top = self.vision.match(screen, self.vision.ipath("gotoStage.png"), roi=(1020, 130, 1750, 540), threshold=0.75)
-                target_pt = m_top.center if m_top.found else match.center
-                self._stage_quest_attempts = 0
-                log.info("幕间列表 -> 点击最上方『前往故事的舞台』 %s", target_pt)
-                self.device.touch(target_pt[0], target_pt[1], delay=1.8)
+                # Strictly prioritize the topmost playable Interlude card (Slot 0) even if Slot 1/2 has '前往故事的舞台'!
+                top_entry = self.vision.find_topmost_interlude_entry(screen)
+                if top_entry is not None and top_entry[0] == "direct":
+                    self._stage_quest_attempts = 0
+                    log.info("🎯 [幕间总列表] 最上方第 1 个为直接进入幕间（优先于下方『前往故事的舞台』）-> 0 Token 点击 %s", top_entry[1])
+                    self.device.touch(top_entry[1][0], top_entry[1][1], delay=1.6)
+                else:
+                    m_top = self.vision.match(screen, self.vision.ipath("gotoStage.png"), roi=(1020, 130, 1750, 540), threshold=0.75)
+                    target_pt = top_entry[1] if top_entry is not None else (m_top.center if m_top.found else match.center)
+                    self._stage_quest_attempts = 0
+                    log.info("幕间列表 -> 点击最上方『前往故事的舞台』 %s", target_pt)
+                    self.device.touch(target_pt[0], target_pt[1], delay=1.8)
 
             elif scene == Scene.INTERLUDE_MENU:
                 m_inter = self.vision.match(screen, self.vision.ipath("gotoInterlude.png"), roi=(0, 80, 360, 320), threshold=0.75)
@@ -1060,7 +1065,7 @@ class InterludeRunner:
                             screen,
                             "当前处于某章节的舞台关卡列表界面（左上角有『前往幕间物语』返回按钮）。"
                             "请注意严格区分『幕间物语』(棕色横幅) 和普通『自由关卡』(绿色横幅)："
-                            "1. 只有当右侧列表中明确存在未通关的棕色『幕间物语』关卡时，才点击该幕间物语关卡条目进入！"
+                            "1. 只有当右侧列表中明确存在未通关的棕色『幕间物语』关卡时，才点击最顶部第 1 个未通关棕色幕间物语条目进入！"
                             "2. 严禁点击绿色普通『自由关卡』(Free Quest) 或已标注 CLEAR 的关卡！"
                             "3. 如果右侧已经没有任何未通关的『幕间物语』关卡（例如只剩下绿色自由关卡），请直接点击左上角『前往幕间物语』按钮返回幕间总列表！",
                         )
@@ -1070,22 +1075,34 @@ class InterludeRunner:
                         log.info("当前幕间舞台已无未通关幕间关卡（尝试=%d）-> 点击左上角『前往幕间物语』返回总列表", self._stage_quest_attempts)
                         self._stage_quest_attempts = 0
                         self.device.touch(m_inter.center[0], m_inter.center[1], delay=1.5)
-                elif self.ai.is_ready:
-                    act = self.ai.resolve_unknown_or_menu(
-                        screen,
-                        "当前处于菜单/终端/地图/关卡列表界面。目标只刷『幕间物语』，严禁刷普通自由关卡："
-                        "1. 如果画面是『幕间物语』列表，请点击未通关的幕间关卡或『前往故事的舞台』。"
-                        "2. 如果画面是『迦勒底之门』界面，请点击『幕间物语』入口（若未看到，在右侧列表上下滑动寻找）。"
-                        "3. 如果画面是主界面『终端』(左上角有『通知』、右上角有『交换道具』、右侧是各章节/特异点/异闻带横幅)："
-                        "   若底部菜单展开着先点右下『关闭』，然后在右侧横幅区域滑动（swipe，从 nx=740,ny=260 滑到 nx=740,ny=850 往上翻列表，或反方向）找到『迦勒底之门』并点击进入！严禁再点右下角『菜单』！"
-                        "4. 如果画面在某具体章节地图内（左上角有『管理室』），点击左上角『管理室』返回终端。",
-                    )
-                    if not self._handle_ai_action(act):
-                        return "done"
                 else:
-                    # Non-AI fallback: click first quest banner on the right list (standard FGO quest list)
-                    log.info("菜单/列表界面（无 AI 模式）-> 尝试点击右侧首个关卡条目")
-                    self.device.touch(1400, 310, delay=1.0)
+                    top_entry = self.vision.find_topmost_interlude_entry(screen)
+                    if top_entry is not None and self._stage_quest_attempts < 2:
+                        self._stage_quest_attempts += 1
+                        log.info(
+                            "🎯 [幕间总列表] 0-Token 严格按从上到下优先点击第 1 个幕间关卡 (%s, 第 %d 次) -> %s",
+                            top_entry[0],
+                            self._stage_quest_attempts,
+                            top_entry[1],
+                        )
+                        self.device.touch(top_entry[1][0], top_entry[1][1], delay=1.6)
+                    elif self.ai.is_ready:
+                        act = self.ai.resolve_unknown_or_menu(
+                            screen,
+                            "当前处于菜单/终端/地图/关卡列表界面。目标只刷『幕间物语』，严禁刷普通自由关卡："
+                            "1. 如果画面是『幕间物语』列表，必须严格按从上到下顺序优先点击最顶部第 1 个未通关的棕色幕间关卡"
+                            "（严禁跳过第 1 个去点第 2 个，哪怕第 2 个标有『上次执行』或『新！』）；只有最顶部第 1 个明确标注『前往故事的舞台』时才点『前往故事的舞台』。"
+                            "2. 如果画面是『迦勒底之门』界面，请点击『幕间物语』入口（若未看到，在右侧列表上下滑动寻找）。"
+                            "3. 如果画面是主界面『终端』(左上角有『通知』、右上角有『交换道具』、右侧是各章节/特异点/异闻带横幅)："
+                            "   若底部菜单展开着先点右下『关闭』，然后在右侧横幅区域滑动（swipe，从 nx=740,ny=260 滑到 nx=740,ny=850 往上翻列表，或反方向）找到『迦勒底之门』并点击进入！严禁再点右下角『菜单』！"
+                            "4. 如果画面在某具体章节地图内（左上角有『管理室』），点击左上角『管理室』返回终端。",
+                        )
+                        if not self._handle_ai_action(act):
+                            return "done"
+                    else:
+                        # Non-AI fallback: click first quest banner on the right list (standard FGO quest list)
+                        log.info("菜单/列表界面（无 AI 模式）-> 尝试点击右侧首个关卡条目")
+                        self.device.touch(1400, 275, delay=1.0)
 
             elif scene == Scene.LOADING:
                 now = time.time()

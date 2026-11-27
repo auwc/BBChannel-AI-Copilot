@@ -813,6 +813,9 @@ class BBCSupervisor:
                     if top_kind == "interlude":
                         return "interlude_guard:章节舞台检测到棕色『幕间物语』，0-Token 安全点入并交还"
                     return "interlude_guard:检测到章节舞台防误点自由关卡"
+                # Interlude master list ('幕间物语'): strictly pick Slot 0 at 0 Token before BBC's whole-screen AP.png jumps to Slot 1!
+                if self.vision.find_topmost_interlude_entry(scr) is not None:
+                    return "interlude_guard:检测到幕间总列表，0-Token 严格按顺序点选第1个幕间并交还"
 
         if self.preempt_stuck_s <= 0:
             return None

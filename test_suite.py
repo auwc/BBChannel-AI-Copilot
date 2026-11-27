@@ -450,6 +450,73 @@ class TestAIInterlude(unittest.TestCase):
         self.assertFalse(cont2)
         self.assertTrue(runner._high_diff_paused)
 
+    def test_topmost_interlude_priority_over_lower_slots_and_goto_stage(self) -> None:
+        from bbc_supervisor import BBCSupervisor
+        from ai_agent import FGOAIAgent
+
+        t_menu = imread_unicode(self.vision.bpath("menu.png"))
+        t_ap = imread_unicode(self.vision.bpath("AP.png"))
+        t_gs = imread_unicode(self.vision.ipath("gotoStage.png"))
+        t_upd = imread_unicode(self.vision.bpath("listupdatebtn.png"))
+        assert t_menu is not None and t_ap is not None and t_gs is not None and t_upd is not None
+
+        # Synthetic Interlude master list:
+        # Slot 0 (y=175..385): direct-enter brown Interlude with AP.png
+        # Slot 1 (y=460..670): brown Interlude with gotoStage.png (MUST NOT skip Slot 0!)
+        master_scr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        master_scr[930:930 + t_menu.shape[0], 1700:1700 + t_menu.shape[1]] = t_menu
+        master_scr[175:265, 1100:1700] = (40, 95, 155)
+        master_scr[265:385, 1100:1700] = (140, 155, 165)
+        master_scr[320:320 + t_ap.shape[0], 1160:1160 + t_ap.shape[1]] = t_ap
+        master_scr[460:550, 1100:1700] = (40, 95, 155)
+        master_scr[550:670, 1100:1700] = (140, 155, 165)
+        master_scr[560:560 + t_gs.shape[0], 1220:1220 + t_gs.shape[1]] = t_gs
+
+        entry = self.vision.find_topmost_interlude_entry(master_scr)
+        self.assertIsNotNone(entry)
+        assert entry is not None
+        self.assertEqual(entry[0], "direct")
+        self.assertLess(entry[1][1], 400)
+
+        # Brown non-Interlude banner WITHOUT AP.png or gotoStage.png (e.g. 主线记录1 Solomon) -> None!
+        solomon_scr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        solomon_scr[930:930 + t_menu.shape[0], 1700:1700 + t_menu.shape[1]] = t_menu
+        solomon_scr[190:290, 1100:1700] = (40, 95, 155)
+        self.assertIsNone(self.vision.find_topmost_interlude_entry(solomon_scr))
+
+        # Runner must click Slot 0 (y < 400), NOT Slot 1's gotoStage.png (y > 500), and hand back at ASSIST_SELECT!
+        assist_scr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        assist_scr[165:165 + t_upd.shape[0], 1350:1350 + t_upd.shape[1]] = t_upd
+        dev = MockDevice([master_scr, assist_scr])
+        self.cfg.ai.enabled = False
+        runner = InterludeRunner(dev, self.vision, FGOAIAgent(self.cfg.ai), self.cfg)
+        outcome = runner.run_single_handoff(max_minutes=1.0, handback_on_next_assist=True, interlude_guard=True)
+        self.assertEqual(outcome, "handed_back")
+        touches = [a[1] for a in dev.actions if a[0] == "touch"]
+        self.assertEqual(len(touches), 1)
+        self.assertLess(touches[0][1], 400)
+
+        # BBCSupervisor proactive peek intercepts Interlude master list when interlude_guard=True
+        sup = BBCSupervisor(self.cfg, preempt_stuck_s=16.0)
+        sup.interlude_guard = True
+        sup.device = MockDevice([master_scr])
+        sup._last_peek_time = 0.0
+        reason = sup._proactive_fgo_peek()
+        self.assertIsNotNone(reason)
+        assert reason is not None
+        self.assertTrue(reason.startswith("interlude_guard:"))
+
+        # Real screenshot with Diarmuid direct at Slot 0 above Vlad gotoStage at Slot 1
+        real_mixed = APP_DIR / "debug_logs" / "20261126_163532_nav.jpg"
+        if real_mixed.is_file():
+            img = imread_unicode(real_mixed)
+            assert img is not None
+            res = self.vision.find_topmost_interlude_entry(img)
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertEqual(res[0], "direct")
+            self.assertLess(res[1][1], 420)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
