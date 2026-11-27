@@ -20,14 +20,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-# Enable Windows DPI awareness BEFORE Tk/Win32 calls so overlay coordinates match BBChannel 1:1
+# Enable Windows Per-Monitor DPI Awareness V2 BEFORE Tk/Win32 calls so GetWindowRect/ClientToScreen/SetCursorPos
+# stay 1:1 in true physical pixels even after closing laptop lid or switching between mixed-DPI monitors!
 try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 except Exception:
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
-        pass
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
 
 import cv2
 import numpy as np
@@ -334,7 +341,7 @@ class BBCWindowController:
         best_loc = (0, 0)
         best_sz = 95
         best_any = -1.0
-        for sz in (75, 95, 110, 130):
+        for sz in (55, 68, 82, 96, 112, 130):
             if gray.shape[0] < sz or gray.shape[1] < sz:
                 continue
             r_st = cv2.matchTemplate(gray, cv2.resize(st_core, (sz, sz)), cv2.TM_CCOEFF_NORMED)
@@ -432,6 +439,7 @@ class BBCWindowController:
                 sx, sy = win32gui.ClientToScreen(top_hwnd, (int(cx), int(cy)))
                 win32api.SetCursorPos((sx, sy))
                 time.sleep(0.04)
+                log.debug("置顶真实点击 target_screen=(%d, %d) actual_cursor=%s", sx, sy, win32api.GetCursorPos())
                 win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
                 time.sleep(0.06)
                 win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
@@ -522,15 +530,16 @@ class BBCWindowController:
                     time.sleep(0.4)
                 continue
 
-            # 2. AssistReport ("助战设置及刷本类型确认") -> "确认开始" button at bottom-right (se, offset 40,40)
+            # 2. AssistReport ("助战设置及刷本类型确认") -> "确认开始" button at bottom-right (proportional for any DPI!)
             rep_hwnd = self.find_named_tk_window(bbc_pid, "助战设置及刷本类型确认")
             if rep_hwnd:
                 _, _, w, h = win32gui.GetClientRect(rep_hwnd)
-                log.info("自动点击『助战设置及刷本类型确认』-> 确认开始")
-                self.click_tk_client_point(rep_hwnd, max(10, w - 85), max(10, h - 55))
+                bx, by = int(w * 0.85), int(h * 0.90)
+                log.info("自动点击『助战设置及刷本类型确认』-> 确认开始 client=(%d, %d) [size=%dx%d]", bx, by, w, h)
+                self.click_tk_client_point(rep_hwnd, bx, by)
                 time.sleep(0.5)
                 if win32gui.IsWindow(rep_hwnd) and win32gui.IsWindowVisible(rep_hwnd):
-                    self.click_tk_client_point(rep_hwnd, max(10, w - 85), max(10, h - 55), fallback_real_mouse=True)
+                    self.click_tk_client_point(rep_hwnd, bx, by, fallback_real_mouse=True)
                     time.sleep(0.4)
                 return
 
@@ -671,15 +680,24 @@ class BBCSupervisor:
             return True
 
         self.status_text = "交还 BBChannel 继续机刷..."
-        for attempt in (1, 2):
-            log.info("🔄 自动点击 BBChannel「开始」，恢复原版高速机刷！(第 %d 次)", attempt)
+        started = False
+        for attempt in (1, 2, 3):
+            log.info("🔄 自动点击 BBChannel「开始」，恢复原版高速机刷！(第 %d/3 次)", attempt)
             self.ctrl.click_bbc_start_button(hwnd2, bbc_pid=pid2)
             self.ctrl.confirm_bbc_start_popups(pid2, wait_s=3.0)
-            time.sleep(0.5)
+            time.sleep(0.6)
             running_now = self.ctrl.is_bbc_running(hwnd2)
             log.info("BBChannel 启动后状态核验: running=%s", running_now)
-            if running_now is not False:
+            if running_now is True:
+                started = True
                 break
+            if running_now is None and attempt >= 2:
+                started = True
+                break
+        if not started:
+            log.warning("⚠️ 连续 3 次尝试启动 BBChannel 后按钮仍显示『开始』，请检查是否被弹窗遮挡或手动点一次开始。")
+            self.status_text = "请手动点BBC开始"
+            return False
         self.status_text = "监护 BBC 机刷中"
         return True
 
