@@ -524,6 +524,7 @@ class BBCSupervisor:
         self.device: Optional[BaseDevice] = None
 
         self.enabled = True
+        self.interlude_guard = bool(cfg.gameplay.interlude_guard)
         self.in_takeover = False
         self.takeover_count = 0
         self.status_text = "等待 BBChannel 启动..."
@@ -542,6 +543,11 @@ class BBCSupervisor:
         if not val and self.in_takeover:
             self._abort_takeover.set()
         log.info("AI 协同接管开关已切换为: %s", "开启" if val else "关闭")
+
+    def set_interlude_guard(self, val: bool) -> None:
+        self.interlude_guard = bool(val)
+        self.cfg.gameplay.interlude_guard = bool(val)
+        log.info("幕间防误刷自由本门禁已切换为: %s", "开启" if val else "关闭")
 
     def trigger_manual_takeover(self) -> None:
         if self.in_takeover:
@@ -564,7 +570,14 @@ class BBCSupervisor:
             self.device = create_device(self.cfg, dry_run=False)
         return self.device
 
-    def _run_takeover_and_resume(self, bbc_pid: int, main_hwnd: int, reason: str, need_stop_bbc: bool = False) -> None:
+    def _run_takeover_and_resume(
+        self,
+        bbc_pid: int,
+        main_hwnd: int,
+        reason: str,
+        need_stop_bbc: bool = False,
+        handback_on_next_assist: bool = False,
+    ) -> None:
         with self._lock:
             self.in_takeover = True
             self._abort_takeover.clear()
@@ -580,7 +593,7 @@ class BBCSupervisor:
                     log.info("检测到 BBChannel 当前已处于『停止』状态，无需再点停止按钮。")
                 else:
                     log.info("先停止 BBChannel，避免与 AI 争抢模拟器控制权...")
-                    self.ctrl.click_bbc_start_button(main_hwnd)
+                    self.ctrl.click_bbc_start_button(main_hwnd, bbc_pid=bbc_pid)
                     time.sleep(1.5)
                     for dlg in self.ctrl.find_bbc_dialogs(bbc_pid):
                         self.ctrl.dismiss_dialog(dlg, preference="ok")
@@ -595,7 +608,11 @@ class BBCSupervisor:
                 stop_event=self._abort_takeover,
                 status_callback=lambda s: setattr(self, "status_text", s),
             )
-            outcome = runner.run_single_handoff(max_minutes=20.0)
+            outcome = runner.run_single_handoff(
+                max_minutes=20.0,
+                handback_on_next_assist=handback_on_next_assist,
+                interlude_guard=self.interlude_guard,
+            )
             log.info("单场 AI 接管结束: outcome=%s", outcome)
 
             if outcome == "handed_back" and self.enabled and not self._stop_all.is_set():
@@ -709,11 +726,19 @@ class BBCSupervisor:
             self._run_takeover_and_resume(bbc_pid, main_hwnd, reason=f"{reason}(兜底)", need_stop_bbc=False)
 
     def _proactive_fgo_peek(self) -> Optional[str]:
-        """Low-frequency (every 4s) read-only ADB check to catch blocked FGO screens BEFORE BBC times out."""
-        if self.preempt_stuck_s <= 0:
+        """Low-frequency read-only ADB check (0 Token) while BBChannel is running.
+
+        Catches:
+        1. '该支援角色不存在。[退出]' before BBC hangs for 180s;
+        2. '编制限制' / stuck TEAM_CONFIRM / ASSIST_SELECT / LOADING before BBC times out;
+        3. When interlude_guard=True: intercepts '连续出击' (RUN_AGAIN) and chapter stage maps
+           ('前往幕间物语' / '前往故事的舞台') so BBChannel NEVER wanders into farming Free Quests!
+        """
+        if self.preempt_stuck_s <= 0 and not self.interlude_guard:
             return None
         now = time.time()
-        if now - self._last_peek_time < 4.0:
+        poll_interval = 1.5 if self.interlude_guard else 4.0
+        if now - self._last_peek_time < poll_interval:
             return None
         self._last_peek_time = now
         try:
@@ -728,16 +753,41 @@ class BBCSupervisor:
         if scene == Scene.FORMATION_RESTRICTED:
             return "提前检测到编制限制"
 
-        # If FGO stays statically on TEAM_CONFIRM / ASSIST_SELECT / UNKNOWN / LOADING for too long, BBC is blocked!
-        if scene in (Scene.TEAM_CONFIRM, Scene.ASSIST_SELECT, Scene.UNKNOWN, Scene.LOADING):
+        # Interlude anti-Free-Quest guard: active continuously while BBChannel runs!
+        if self.interlude_guard:
+            if scene == Scene.RUN_AGAIN:
+                return "interlude_guard:检测到『连续出击』防误刷自由本"
+            if scene == Scene.INTERLUDE_GOTO_STAGE:
+                return "interlude_guard:检测到幕间总列表(前往故事的舞台)"
+            if scene == Scene.INTERLUDE_MENU:
+                # Chapter stage map with top-left '前往幕间物语' -> immediately filter Free Quests!
+                if self.vision.match(scr, self.vision.ipath("gotoInterlude.png"), roi=(0, 80, 360, 320), threshold=0.75).found:
+                    return "interlude_guard:检测到章节舞台防误点自由关卡"
+
+        if self.preempt_stuck_s <= 0:
+            return None
+
+        # Static-stuck check on blocking screens (also catches direct Interlude list if BBC is in 98-run mode)
+        watch_scenes = (Scene.TEAM_CONFIRM, Scene.ASSIST_SELECT, Scene.UNKNOWN, Scene.LOADING)
+        if self.interlude_guard:
+            watch_scenes = watch_scenes + (Scene.INTERLUDE_MENU,)
+
+        if scene in watch_scenes:
             if self._peek_scene_since is None:
                 self._peek_scene_since = now
                 self._peek_last_frame = scr
                 return None
             diff = frame_diff_score(self._peek_last_frame, scr) if self._peek_last_frame is not None else 99.0
             self._peek_last_frame = scr
-            limit_s = max(self.preempt_stuck_s, 35.0) if scene == Scene.LOADING else self.preempt_stuck_s
+            if scene == Scene.LOADING:
+                limit_s = max(self.preempt_stuck_s, 35.0)
+            elif scene == Scene.INTERLUDE_MENU:
+                limit_s = min(self.preempt_stuck_s, 8.0)
+            else:
+                limit_s = self.preempt_stuck_s
             if diff < 3.5 and (now - self._peek_scene_since) >= limit_s:
+                if scene == Scene.INTERLUDE_MENU and self.interlude_guard:
+                    return f"interlude_guard:幕间列表静止({int(now - self._peek_scene_since)}s)"
                 return f"提前检测到{scene.value}静止卡住({int(now - self._peek_scene_since)}s)"
             if diff >= 3.5:
                 self._peek_scene_since = now
@@ -829,6 +879,16 @@ class BBCSupervisor:
                 self._recover_support_missing_and_resume(
                     bbc_pid, main_hwnd, reason=clean_reason, need_stop_bbc=True
                 )
+            elif preempt_reason.startswith("interlude_guard:"):
+                clean_reason = preempt_reason.split(":", 1)[1]
+                log.warning("🛡️ [防误刷自由本] %s -> 立刻暂停 BBC 并安全切回下一幕间助战页再交还！", clean_reason)
+                self._run_takeover_and_resume(
+                    bbc_pid,
+                    main_hwnd,
+                    reason=clean_reason,
+                    need_stop_bbc=True,
+                    handback_on_next_assist=True,
+                )
             else:
                 log.warning("🚨 %s，在 BBC 超时报错前主动接管！", preempt_reason)
                 self._run_takeover_and_resume(bbc_pid, main_hwnd, reason=preempt_reason, need_stop_bbc=True)
@@ -890,6 +950,22 @@ class FloatingAIOverlay:
         )
         self.now_btn.pack(side="left", padx=(4, 0))
 
+        self.guard_btn = tk.Button(
+            top_row,
+            text="防自由本: 开",
+            font=("Microsoft YaHei UI", 8, "bold"),
+            fg="#FFFFFF",
+            bg="#2E86C1",
+            activebackground="#21618C",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            padx=5,
+            pady=2,
+            cursor="hand2",
+            command=self._on_toggle_guard,
+        )
+        self.guard_btn.pack(side="left", padx=(4, 0))
+
         close_btn = tk.Button(
             top_row,
             text="×",
@@ -940,6 +1016,9 @@ class FloatingAIOverlay:
     def _on_toggle(self) -> None:
         self.sup.set_enabled(not self.sup.enabled)
 
+    def _on_toggle_guard(self) -> None:
+        self.sup.set_interlude_guard(not self.sup.interlude_guard)
+
     def _on_close(self) -> None:
         self.sup.shutdown()
         self.root.destroy()
@@ -956,6 +1035,11 @@ class FloatingAIOverlay:
             self.toggle_btn.configure(text="AI接管: 开", bg="#1E9E5A")
         else:
             self.toggle_btn.configure(text="AI接管: 关", bg="#5C6370")
+
+        if self.sup.interlude_guard:
+            self.guard_btn.configure(text="防自由本: 开", bg="#2E86C1")
+        else:
+            self.guard_btn.configure(text="防自由本: 关", bg="#5C6370")
 
         tr = self.sup.ai.tracker
         sym = currency_symbol(tr.currency)

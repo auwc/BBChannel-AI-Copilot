@@ -32,6 +32,7 @@
         "master_skill_final_wave_only": true,
         "burst_all_np": true,
         "decline_friend_request": true,
+        "interlude_guard": true,
         "loop_interval": 0.6
     },
     "ai": {

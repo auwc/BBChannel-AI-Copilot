@@ -304,6 +304,54 @@ class TestAIInterlude(unittest.TestCase):
         self.assertGreaterEqual(len(touch_actions), 1)
         self.assertTrue(790 <= touch_actions[0][0] <= 1130 and 800 <= touch_actions[0][1] <= 890)
 
+    def test_interlude_guard_intercepts_run_again_and_chapter_stage(self) -> None:
+        from bbc_supervisor import BBCSupervisor
+        from ai_agent import FGOAIAgent
+
+        def make_screen(tmpl_path: Path, x: int, y: int) -> np.ndarray:
+            c = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            t = imread_unicode(tmpl_path)
+            assert t is not None
+            c[y:y + t.shape[0], x:x + t.shape[1]] = t
+            return c
+
+        run_again_scr = make_screen(self.vision.bpath("run_again.png"), 1150, 800)
+        goto_inter_scr = make_screen(self.vision.ipath("gotoInterlude.png"), 30, 120)
+        goto_stage_scr = make_screen(self.vision.ipath("gotoStage.png"), 1200, 320)
+        assist_scr = make_screen(self.vision.bpath("listupdatebtn.png"), 1350, 165)
+
+        # 1. Proactive peek catches RUN_AGAIN & gotoInterlude when interlude_guard=True
+        sup = BBCSupervisor(self.cfg, preempt_stuck_s=16.0)
+        sup.interlude_guard = True
+        sup.device = MockDevice([run_again_scr, goto_inter_scr, run_again_scr])
+
+        sup._last_peek_time = 0.0
+        r1 = sup._proactive_fgo_peek()
+        self.assertIsNotNone(r1)
+        self.assertTrue(r1.startswith("interlude_guard:"))
+
+        sup._last_peek_time = 0.0
+        r2 = sup._proactive_fgo_peek()
+        self.assertIsNotNone(r2)
+        self.assertTrue(r2.startswith("interlude_guard:"))
+
+        # When interlude_guard=False (e.g. normal Event/QP farming), RUN_AGAIN must NOT be intercepted!
+        sup.interlude_guard = False
+        sup._last_peek_time = 0.0
+        r3 = sup._proactive_fgo_peek()
+        self.assertIsNone(r3)
+
+        # 2. handback_on_next_assist closes RUN_AGAIN (left button), clicks gotoStage, and hands back at ASSIST_SELECT!
+        dev = MockDevice([run_again_scr, goto_stage_scr, assist_scr])
+        self.cfg.ai.enabled = False
+        runner = InterludeRunner(dev, self.vision, FGOAIAgent(self.cfg.ai), self.cfg)
+        outcome = runner.run_single_handoff(max_minutes=1.0, handback_on_next_assist=True, interlude_guard=True)
+        self.assertEqual(outcome, "handed_back")
+        touches = [a[1] for a in dev.actions if a[0] == "touch"]
+        self.assertGreaterEqual(len(touches), 2)
+        # First click must be BTN_RUN_AGAIN_CLOSE (left '关闭' button around x=510..750, NOT right '连续出击'!)
+        self.assertTrue(500 <= touches[0][0] <= 760 and 805 <= touches[0][1] <= 895)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -585,17 +585,25 @@ class InterludeRunner:
     def _should_stop(self) -> bool:
         return bool(self.stop_event and self.stop_event.is_set())
 
-    def run_single_handoff(self, max_minutes: float = 20.0) -> str:
-        """Take over ONE unsupported battle/story chain from BBChannel, then return cleanly
-        once FGO reaches a BBC-resumable screen (ASSIST_SELECT / RUN_AGAIN).
+    def run_single_handoff(
+        self,
+        max_minutes: float = 20.0,
+        handback_on_next_assist: bool = False,
+        interlude_guard: Optional[bool] = None,
+    ) -> str:
+        """Take over ONE unsupported battle/story chain (or Interlude navigation) from BBChannel,
+        then return cleanly once FGO reaches a BBC-resumable screen.
 
-        `max_minutes` acts as a per-quest inactivity deadline (resets every time a battle completes),
-        so multi-arrow locked-formation Interludes with no ASSIST_SELECT screen in between never abort mid-run.
+        - When `handback_on_next_assist=True` (used by Interlude Free-Quest guard), returns to
+          BBChannel as soon as navigation lands cleanly on the next real Interlude's `ASSIST_SELECT`
+          (without fighting a normal battle that BBChannel can handle natively).
+        - `max_minutes` acts as a per-quest inactivity deadline (resets every time a battle completes),
+          so multi-arrow locked-formation Interludes with no ASSIST_SELECT screen in between never abort mid-run.
 
         Returns a short outcome string: 'handed_back', 'stopped', 'timeout', or 'failed'.
         """
-        log.info("⚡ [AI接管] 开始接管当前异常幕间关卡，打完本场后将自动交还 BBChannel 机刷！")
-        self._emit_status("AI接管中: 处理当前关卡")
+        log.info("⚡ [AI接管] 开始接管当前异常/导航环节，就位后将自动交还 BBChannel 机刷！")
+        self._emit_status("AI接管中: 导航/处理关卡")
         self.completed_quests = 0
         self._in_battle = False
         self._saw_story_or_battle = False
@@ -603,7 +611,13 @@ class InterludeRunner:
         self._formation_steps.clear()
         self._team_confirm_streak = 0
         self._assist_streak = 0
-        return self._run_loop(handoff_single=True, per_quest_timeout_s=max_minutes * 60.0)
+        guard = self.cfg.gameplay.interlude_guard if interlude_guard is None else bool(interlude_guard)
+        return self._run_loop(
+            handoff_single=True,
+            per_quest_timeout_s=max_minutes * 60.0,
+            handback_on_next_assist=handback_on_next_assist,
+            interlude_guard=guard,
+        )
 
     def _eat_apple(self, screen: np.ndarray) -> bool:
         if not self.cfg.gameplay.eat_apple:
@@ -704,10 +718,22 @@ class InterludeRunner:
                  self.cfg.gameplay.max_quests or "无限",
                  "启用" if self.ai.is_ready else "纯规则模式")
         log.info("按 Ctrl+C 可随时安全停止。")
-        self._run_loop(handoff_single=False, per_quest_timeout_s=None)
+        self._run_loop(
+            handoff_single=False,
+            per_quest_timeout_s=None,
+            handback_on_next_assist=False,
+            interlude_guard=self.cfg.gameplay.interlude_guard,
+        )
 
-    def _run_loop(self, handoff_single: bool, per_quest_timeout_s: Optional[float]) -> str:
+    def _run_loop(
+        self,
+        handoff_single: bool,
+        per_quest_timeout_s: Optional[float],
+        handback_on_next_assist: bool = False,
+        interlude_guard: bool = True,
+    ) -> str:
         deadline = (time.time() + per_quest_timeout_s) if per_quest_timeout_s is not None else None
+        nav_acted = False
         while True:
             if self._should_stop():
                 log.info("收到停止信号，退出循环。")
@@ -727,15 +753,19 @@ class InterludeRunner:
 
             # In single-quest BBC handoff mode: BBChannel's Start button ONLY accepts
             # Assist Select / Team Confirm / Loading / Battle (NOT Interlude Menu or gotoStage!).
-            # So after finishing the abnormal battle (or pure-story node), keep navigating through
-            # the Interlude menu into the NEXT quest, and hand control back to BBChannel the instant
-            # FGO arrives cleanly at ASSIST_SELECT (or RUN_AGAIN)!
+            # When interlude_guard=True, NEVER hand back on RUN_AGAIN (that means a Free Quest!);
+            # close RUN_AGAIN first, navigate to the next real Interlude, and hand back at ASSIST_SELECT!
             if handoff_single and not self._in_battle and not self._resolving_formation:
                 finished_one = (self.completed_quests >= 1) or self._saw_story_or_battle
-                if finished_one and scene in (Scene.ASSIST_SELECT, Scene.RUN_AGAIN):
-                    log.info("✅ [AI接管] 本场已完成并进入下一关 %s（BBC 可直接接管阶段），交还给 BBChannel 继续机刷！", scene.value)
+                ready_for_handback = finished_one or (handback_on_next_assist and nav_acted)
+                handback_scenes = (Scene.ASSIST_SELECT,) if interlude_guard else (Scene.ASSIST_SELECT, Scene.RUN_AGAIN)
+                if ready_for_handback and scene in handback_scenes:
+                    log.info("✅ [AI接管] 已就位下一关 %s（BBC 可直接接管阶段），交还给 BBChannel 继续机刷！", scene.value)
                     self._emit_status("已就位助战页，交还BBC")
                     return "handed_back"
+
+            if scene != Scene.ASSIST_SELECT:
+                nav_acted = True
 
             if scene != Scene.UNKNOWN:
                 self._unknown_since = None

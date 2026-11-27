@@ -84,6 +84,9 @@ class GameplayConfig:
     burst_all_np: bool = True
     # Avoid clicking enemy/friend request accept
     decline_friend_request: bool = True
+    # Interlude anti-Free-Quest guard: intercepts RUN_AGAIN ("连续出击") & chapter stage maps
+    # so BBChannel never accidentally farms normal Free Quests in a loop while clearing Interludes
+    interlude_guard: bool = True
     loop_interval: float = 0.6
 
 
@@ -167,6 +170,7 @@ def save_default_config(path: Path) -> None:
             "master_skill_final_wave_only": cfg.gameplay.master_skill_final_wave_only,
             "burst_all_np": cfg.gameplay.burst_all_np,
             "decline_friend_request": cfg.gameplay.decline_friend_request,
+            "interlude_guard": cfg.gameplay.interlude_guard,
             "loop_interval": cfg.gameplay.loop_interval,
         },
         "ai": {
