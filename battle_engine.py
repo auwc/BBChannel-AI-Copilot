@@ -844,6 +844,7 @@ class InterludeRunner:
     ) -> str:
         deadline = (time.time() + per_quest_timeout_s) if per_quest_timeout_s is not None else None
         nav_acted = False
+        snap_err_streak = 0
         while True:
             if self._should_stop():
                 log.info("收到停止信号，退出循环。")
@@ -858,7 +859,16 @@ class InterludeRunner:
                 log.info("✅ 已完成设定的 %d 次幕间/战斗任务，任务结束。", self.completed_quests)
                 return "done"
 
-            screen = self.device.snapshot()
+            try:
+                screen = self.device.snapshot()
+                snap_err_streak = 0
+            except Exception as e:
+                snap_err_streak += 1
+                log.warning("⚠️ 截屏偶发失败 (%d/5): %s", snap_err_streak, e)
+                if snap_err_streak >= 5:
+                    raise
+                time.sleep(1.0)
+                continue
             scene, match = self.vision.detect_scene(screen)
 
             # In single-quest BBC handoff mode: BBChannel's Start button ONLY accepts

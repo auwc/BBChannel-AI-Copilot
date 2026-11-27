@@ -153,6 +153,7 @@ class AdbDevice(BaseDevice):
         super().__init__(jitter_px=jitter_px, action_delay=action_delay, dry_run=dry_run)
         self.serial = serial
         self.adb_path = adb_path
+        self._use_raw_screencap = True
 
     def _run(self, args: Sequence[str], timeout: float = 15.0, binary: bool = False) -> bytes:
         cmd = [self.adb_path]
@@ -190,31 +191,53 @@ class AdbDevice(BaseDevice):
         log.info("ADB 连接成功，设备原始分辨率: %dx%d", w, h)
 
     def raw_snapshot(self) -> np.ndarray:
-        # Fast path: uncompressed raw RGBA screencap (~150-250ms, 6x faster than PNG '-p'!)
-        raw_bytes = self._run(["exec-out", "screencap"], timeout=8.0, binary=True)
-        if raw_bytes and len(raw_bytes) >= 16:
-            w, h, fmt = int.from_bytes(raw_bytes[0:4], "little"), int.from_bytes(raw_bytes[4:8], "little"), int.from_bytes(raw_bytes[8:12], "little")
-            if 320 <= w <= 4096 and 240 <= h <= 4096 and fmt == 1:
-                expected = w * h * 4
-                # Android 9+ raw screencap has 16-byte header (w, h, fmt, colorspace); older Android has 12-byte header
-                for hdr_len in (16, 12):
-                    if len(raw_bytes) >= hdr_len + expected:
-                        rgba = np.frombuffer(raw_bytes, dtype=np.uint8, count=expected, offset=hdr_len).reshape((h, w, 4))
-                        return cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+        # Fast path: uncompressed raw RGBA screencap (~150-250ms, 6x faster than PNG '-p')
+        if self._use_raw_screencap:
+            try:
+                raw_bytes = self._run(["exec-out", "screencap"], timeout=8.0, binary=True)
+                if raw_bytes and len(raw_bytes) >= 16:
+                    w = int.from_bytes(raw_bytes[0:4], "little")
+                    h = int.from_bytes(raw_bytes[4:8], "little")
+                    fmt = int.from_bytes(raw_bytes[8:12], "little")
+                    if 320 <= w <= 4096 and 240 <= h <= 4096 and fmt == 1:
+                        expected = w * h * 4
+                        for hdr_len in (16, 12):
+                            if len(raw_bytes) >= hdr_len + expected:
+                                rgba = np.frombuffer(raw_bytes, dtype=np.uint8, count=expected, offset=hdr_len).reshape((h, w, 4))
+                                return cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+            except subprocess.TimeoutExpired:
+                log.warning("ADB raw screencap 超时，自动切换为更稳定的 PNG screencap 模式")
+                self._use_raw_screencap = False
+            except Exception as e:
+                log.debug("ADB raw screencap 失败 (%s)，回退 PNG 模式", e)
+                self._use_raw_screencap = False
 
-        # Fallback: standard PNG screencap
-        png_bytes = self._run(["exec-out", "screencap", "-p"], timeout=10.0, binary=True)
-        if not png_bytes:
-            raise RuntimeError("adb exec-out screencap 返回空数据")
-        arr = np.frombuffer(png_bytes, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
-            # Fallback: Windows CRLF fix if older adb corrupted stdout
-            arr = np.frombuffer(png_bytes.replace(b"\r\n", b"\n"), dtype=np.uint8)
-            img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
-            raise RuntimeError("无法解码 ADB 截屏图像")
-        return img
+        # Fallback: standard PNG screencap with 1 automatic reconnect retry on transient timeout
+        last_err: Optional[Exception] = None
+        for attempt in (1, 2):
+            try:
+                png_bytes = self._run(["exec-out", "screencap", "-p"], timeout=12.0, binary=True)
+                if not png_bytes:
+                    raise RuntimeError("adb exec-out screencap 返回空数据")
+                arr = np.frombuffer(png_bytes, dtype=np.uint8)
+                img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if img is None:
+                    arr = np.frombuffer(png_bytes.replace(b"\r\n", b"\n"), dtype=np.uint8)
+                    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if img is None:
+                    raise RuntimeError("无法解码 ADB 截屏图像")
+                return img
+            except (subprocess.TimeoutExpired, RuntimeError) as e:
+                last_err = e
+                if attempt == 1:
+                    log.warning("ADB 截屏偶发超时/失败 (%s)，尝试重连并重试...", e)
+                    if ":" in self.serial:
+                        try:
+                            self._run(["connect", self.serial], timeout=5.0)
+                        except Exception:
+                            pass
+                    time.sleep(0.6)
+        raise RuntimeError(f"ADB 截屏连续失败: {last_err}")
 
     def raw_touch(self, x: int, y: int) -> None:
         self._run(["shell", "input", "tap", str(x), str(y)], timeout=8.0)
@@ -348,15 +371,15 @@ def auto_detect_mumu_install_path() -> Optional[str]:
                 if not exe:
                     continue
                 p = Path(exe).resolve()
-                # Walk up to find the root folder containing external_renderer_ipc.dll
-                for anc in [p.parent, *p.parents[:5]]:
-                    for rel in (
-                        Path("shell/sdk/external_renderer_ipc.dll"),
-                        Path("nx_device/12.0/shell/sdk/external_renderer_ipc.dll"),
-                        Path("sdk/external_renderer_ipc.dll"),
-                    ):
-                        if (anc / rel).is_file():
-                            return str(anc)
+                ancestors = [a for a in [p.parent, *p.parents[:5]] if a.name.lower() not in ("shell", "sdk", "nx_main")]
+                # Pass 1: prefer MuMu5/nx_device root (e.g. D:\Program Files\Netease\MuMu) over inner ...\12.0 dir
+                for anc in ancestors:
+                    if (anc / "nx_device" / "12.0" / "shell" / "sdk" / "external_renderer_ipc.dll").is_file():
+                        return str(anc)
+                # Pass 2: classic MuMu12 layout (<root>/shell/sdk/external_renderer_ipc.dll)
+                for anc in ancestors:
+                    if (anc / "shell" / "sdk" / "external_renderer_ipc.dll").is_file():
+                        return str(anc)
     except Exception:
         pass
 
