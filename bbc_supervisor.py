@@ -176,8 +176,13 @@ class BBCWindowController:
                     return True
                 if title in ("助战设置及刷本类型确认", "简/繁中服请在游戏中关闭字幕"):
                     return True
-                l, t, r, b = win32gui.GetWindowRect(hwnd)
-                w, h = r - l, b - t
+                if win32gui.IsIconic(hwnd):
+                    # Minimized windows report (-32000, -32000, ...); inspect their normal placement rect instead
+                    nl, nt, nr, nb = win32gui.GetWindowPlacement(hwnd)[4]
+                    w, h = nr - nl, nb - nt
+                else:
+                    l, t, r, b = win32gui.GetWindowRect(hwnd)
+                    w, h = r - l, b - t
                 if w >= 500 and h >= 350:
                     candidates.append((w * h, pid, hwnd))
             except Exception:
@@ -275,11 +280,23 @@ class BBCWindowController:
             ww, wh = max(1, r - l), max(1, b - t)
             bmp.CreateCompatibleBitmap(mfc_dc, ww, wh)
             save_dc.SelectObject(bmp)
-            # PW_RENDERFULLCONTENT = 2
-            ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)
-            raw = bmp.GetBitmapBits(True)
-            img = np.frombuffer(raw, dtype=np.uint8).reshape((wh, ww, 4))
-            bgr = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+            # Try PW_RENDERFULLCONTENT (2) first; fall back to GDI PrintWindow (0) and BitBlt for Tkinter windows
+            bgr = None
+            for flags in (2, 0):
+                ctypes.windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), flags)
+                raw = bmp.GetBitmapBits(True)
+                img = np.frombuffer(raw, dtype=np.uint8).reshape((wh, ww, 4))
+                cand = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+                if float(np.mean(cand)) >= 5.0:
+                    bgr = cand
+                    break
+            if bgr is None:
+                save_dc.BitBlt((0, 0), (ww, wh), mfc_dc, (0, 0), win32con.SRCCOPY)
+                raw = bmp.GetBitmapBits(True)
+                img = np.frombuffer(raw, dtype=np.uint8).reshape((wh, ww, 4))
+                cand = cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+                if float(np.mean(cand)) >= 5.0:
+                    bgr = cand
             win32gui.DeleteObject(bmp.GetHandle())
             save_dc.DeleteDC()
             mfc_dc.DeleteDC()
