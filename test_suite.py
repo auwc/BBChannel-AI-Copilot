@@ -420,7 +420,7 @@ class TestAIInterlude(unittest.TestCase):
                 return {"servant_name": "恩奇都", "quest_title": "由神创造，由人编织，回归泥土 Ⅱ", "enemies": "恩奇都", "observed_gimmicks": "无敌3次"}
             def synthesize_tactical_guide(self, quest_info, wiki_text, battle_screen=None):
                 return "敌方有3次无敌，前3下平A破无敌再开宝具，留回避防满气槽。"
-            def decide_battle_turn(self, screen, state, cards=None, guide_brief=""):
+            def decide_battle_turn(self, screen, state, cards=None, guide_brief="", battle_history=None, turn_number=1):
                 self.battle_guides_received.append(guide_brief)
                 return {"target_enemy": 1, "skills": [], "master_skills": [], "use_np_slots": [], "prefer_color": "A", "reason": "先平A破无敌"}
 
@@ -565,6 +565,71 @@ class TestAIInterlude(unittest.TestCase):
         self.assertEqual(frame.shape, (8, 16, 3))
         self.assertEqual(dev._handle, 2)
         self.assertIn(1, fake.disconnected)
+
+    def test_ai_battle_analysis_on_bbc_fallback_and_zero_np_guard(self) -> None:
+        from battle_engine import AdaptiveBattleEngine
+        from vision import BattleState, CardInfo
+
+        class FakeTacticalAI:
+            is_ready = True
+            def __init__(self) -> None:
+                self.calls: List[dict] = []
+            def decide_battle_turn(self, screen, state, cards=None, guide_brief="", battle_history=None, turn_number=1):
+                self.calls.append({"turn": turn_number, "wave": state.wave, "history": list(battle_history or [])})
+                return {
+                    "target_enemy": 2,
+                    "skills": [[1, 1]],
+                    "master_skills": [],
+                    "use_np_slots": [],  # intentionally hold NP!
+                    "prefer_color": "A",
+                    "reason": "单挑首回合先开自充，保留宝具留给Boss面",
+                }
+
+        # Synthetic BATTLE_MAIN & BATTLE_CARDS screens
+        t_atk = imread_unicode(self.vision.bpath("attack.png"))
+        t_back = imread_unicode(self.vision.bpath("back.png"))
+        assert t_atk is not None and t_back is not None
+        main_scr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        main_scr[920:920 + t_atk.shape[0], 1640:1640 + t_atk.shape[1]] = t_atk
+        card_scr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        card_scr[950:950 + t_back.shape[0], 1680:1680 + t_back.shape[1]] = t_back
+
+        # 1. Solo battle (alive=[True, False, False]) skips BBC script and invokes AI tactical analysis!
+        dev = MockDevice([main_scr, main_scr, main_scr, main_scr, card_scr, card_scr])
+        fake_ai = FakeTacticalAI()
+        self.cfg.ai.ai_battle_on_fallback = True
+        self.cfg.ai.battle_ai_from_turn = 0
+        eng = AdaptiveBattleEngine(dev, self.vision, fake_ai, self.cfg)
+
+        solo_state = BattleState(wave=1, total_waves=2, alive=[True, False, False], np_values=[100, 0, 0], skills_ready=[True, True, True] + [False] * 6)
+        orig_perceive = self.vision.perceive_battle_main
+        self.vision.perceive_battle_main = lambda _s: solo_state
+        try:
+            eng.execute_battle_turn(main_scr)
+        finally:
+            self.vision.perceive_battle_main = orig_perceive
+
+        self.assertEqual(len(fake_ai.calls), 1)
+        self.assertEqual(len(eng._battle_history), 1)
+        # AI chose target_enemy=2 -> ENEMY_POS[1] = (512, 58) must be clicked, and only 1 skill (#1) instead of mashing #2/#3!
+        touches = [a[1] for a in dev.actions if a[0] == "touch"]
+        self.assertTrue(any(abs(x - 512) <= 10 and abs(y - 58) <= 10 for x, y in touches))
+
+        # 2. Zero-NP guard: NP=[0, 22, 0] must NEVER click NP cards even if visual detector returns True!
+        dev2 = MockDevice([card_scr])
+        eng2 = AdaptiveBattleEngine(dev2, self.vision, fake_ai, self.cfg)
+        zero_state = BattleState(wave=1, total_waves=1, alive=[True, True, True], np_values=[0, 22, 0], skills_ready=[False] * 9)
+        orig_cards = self.vision.perceive_command_cards
+        self.vision.perceive_command_cards = lambda _s: (
+            [CardInfo(index=i, color="B", advantage=0, crit_star=0, sealed=False, servant_cluster=i) for i in range(5)],
+            [True, True, True],  # simulate false-positive visual NP ready!
+        )
+        try:
+            eng2.execute_card_selection(card_scr, state=zero_state, ai_plan=None)
+        finally:
+            self.vision.perceive_command_cards = orig_cards
+        np_clicks = [pt for _, pt in dev2.actions if pt[1] < 450]
+        self.assertEqual(len(np_clicks), 0)
 
 
 if __name__ == "__main__":

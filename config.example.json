@@ -47,6 +47,7 @@
         "max_calls_per_hour": 120,
         "max_budget": 2.0,
         "battle_ai_from_turn": 0,
+        "ai_battle_on_fallback": true,
         "stuck_seconds_for_ai": 6.0,
         "static_diff_threshold": 3.0,
         "save_debug_images": true,

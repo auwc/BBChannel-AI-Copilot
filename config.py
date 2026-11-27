@@ -23,8 +23,11 @@ class AIConfig:
     max_calls_per_hour: int = 120
     # Hard budget limit (in price_currency, default ¥2.00); pauses AI calls if cumulative cost reaches this cap
     max_budget: float = 2.0
-    # Turn number (1-indexed) at which to consult VLM in battle; 0 = never call AI during normal battle turns
+    # Turn number (1-indexed) at which to consult VLM in battle; 0 = only on fallback/tactical turns
     battle_ai_from_turn: int = 0
+    # When BBC native script does not apply (locked NPC / solo / formation change / extra boss turns),
+    # automatically invoke AI tactical battle analysis instead of blindly mashing all skills
+    ai_battle_on_fallback: bool = True
     # Seconds a screen must remain STATIC (unchanged) in UNKNOWN state before invoking VLM fallback
     stuck_seconds_for_ai: float = 6.0
     # Downsampled mean pixel diff below which two frames are considered static (not animating)

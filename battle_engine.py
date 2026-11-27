@@ -158,6 +158,7 @@ class AdaptiveBattleEngine:
         self.wave_turn = 0  # 0-indexed turn within current wave (matches BBC's roundX_turnY)
         self._bbc_fallback = False
         self._master_used: List[bool] = [False, False, False]
+        self._battle_history: List[str] = []
         self.tactical_guide_brief: str = ""
         self.tactical_quest_name: str = ""
 
@@ -167,6 +168,7 @@ class AdaptiveBattleEngine:
         self.wave_turn = 0
         self._bbc_fallback = False
         self._master_used = [False, False, False]
+        self._battle_history.clear()
 
     def activate_tactical_mode(self, quest_name: str, guide_brief: str) -> None:
         """Enable Turn-1 VLM Tactical AI powered by a Mooncell walkthrough for a high-difficulty retry."""
@@ -212,7 +214,7 @@ class AdaptiveBattleEngine:
             return SKILL_TARGET_POS2[min(pos_idx, 1)]
         return SKILL_TARGET_POS3[min(slot_1_to_3 - 1, 2)]
 
-    def _wait_attack_ready(self, timeout: float = 5.0) -> Optional[np.ndarray]:
+    def _wait_attack_ready(self, timeout: float = 5.5) -> Optional[np.ndarray]:
         t0 = time.time()
         while time.time() - t0 < timeout:
             scr = self.device.snapshot()
@@ -224,6 +226,23 @@ class AdaptiveBattleEngine:
             # Tap safe empty area to accelerate skill animation
             self.device.touch(BTN_SKIP_ANIM[0], BTN_SKIP_ANIM[1], delay=0.14)
         return None
+
+    def _wait_skill_anim_start(self, max_wait: float = 0.55) -> Optional[np.ndarray]:
+        """Wait briefly after tapping a skill/target so fast 17ms MuMu IPC doesn't outrun FGO's UI transition."""
+        t0 = time.time()
+        last_scr: Optional[np.ndarray] = None
+        while time.time() - t0 < max_wait:
+            last_scr = self.device.snapshot()
+            if self.vision.has_skill_not_available(last_scr).found:
+                return last_scr
+            if self.vision.has_modal_close_x(last_scr).found:
+                return last_scr
+            sc, _ = self.vision.detect_scene(last_scr)
+            if sc != Scene.BATTLE_MAIN:
+                # Attack button disappeared -> skill cast animation genuinely started!
+                return last_scr
+            time.sleep(0.08)
+        return last_scr
 
     def _cast_single_skill(
         self,
@@ -237,14 +256,17 @@ class AdaptiveBattleEngine:
         if idx < 0 or idx >= 9:
             return False
 
-        log.info("施放技能 #%d (slot=%d)", skill_idx_1_to_9, idx // 3 + 1)
-        self.device.touch_rect(SKILL_POS[idx], delay=0.22)
+        log.info("施放技能 #%d (slot=%d%s)", skill_idx_1_to_9, idx // 3 + 1, f", target={explicit_target}" if explicit_target else "")
+        self.device.touch_rect(SKILL_POS[idx], delay=0.28)
 
-        scr = self.device.snapshot()
+        scr = self._wait_skill_anim_start(max_wait=0.55)
+        if scr is None:
+            scr = self.device.snapshot()
+
         # Case 1: Skill unavailable notice (e.g., already full HP / condition unmet)
         if self.vision.has_skill_not_available(scr).found:
             log.info("技能 #%d 提示不可用，关闭弹窗", skill_idx_1_to_9)
-            self.device.touch_rect((860, 810, 1060, 880), delay=0.18)
+            self.device.touch_rect((860, 810, 1060, 880), delay=0.22)
             return False
 
         # Case 2: Target selection modal or special multi-option modal appeared (close X visible)
@@ -253,23 +275,21 @@ class AdaptiveBattleEngine:
             target_slot = self._choose_target_slot(alive, np_values, preferred_slot=explicit_target)
             target_rect = self._target_rect_for_slot(target_slot, alive)
             log.info("检测到技能目标/选项弹窗 -> 选择目标 %d 号位", target_slot)
-            self.device.touch_rect(target_rect, delay=0.22)
+            self.device.touch_rect(target_rect, delay=0.28)
 
-            # Re-check for rare 2-level special skill modals (skip extra snapshot on scripted explicit targets)
-            if explicit_target is None:
-                scr2 = self.device.snapshot()
-                mx2 = self.vision.has_modal_close_x(scr2)
-                if mx2.found:
-                    log.info("检测到二级特殊技能选项 -> 选择默认选项 1")
-                    self.device.touch_rect(MODAL_2OPT_POS[0], delay=0.22)
-                    scr3 = self.device.snapshot()
-                    mx3 = self.vision.has_modal_close_x(scr3)
-                    if mx3.found:
-                        log.warning("弹窗仍未关闭，点击关闭按钮避免卡死")
-                        self.device.touch(mx3.center[0], mx3.center[1], delay=0.18)
-                        return False
+            # Wait briefly for either animation start or rare 2-level special skill modal
+            scr2 = self._wait_skill_anim_start(max_wait=0.45)
+            if scr2 is not None and self.vision.has_modal_close_x(scr2).found:
+                log.info("检测到二级特殊技能选项 -> 选择默认选项 1")
+                self.device.touch_rect(MODAL_2OPT_POS[0], delay=0.25)
+                scr3 = self.device.snapshot()
+                mx3 = self.vision.has_modal_close_x(scr3)
+                if mx3.found:
+                    log.warning("弹窗仍未关闭，点击关闭按钮避免卡死")
+                    self.device.touch(mx3.center[0], mx3.center[1], delay=0.20)
+                    return False
 
-        self._wait_attack_ready(timeout=4.8)
+        self._wait_attack_ready(timeout=5.5)
         return True
 
     def _cast_master_skills(self, state: BattleState) -> None:
@@ -388,9 +408,18 @@ class AdaptiveBattleEngine:
         return True, np_seq
 
     def execute_battle_turn(self, screen: np.ndarray) -> None:
-        """Run one complete turn from BATTLE_MAIN through Attack & Card Selection."""
+        """Run one complete turn from BATTLE_MAIN through Attack & Card Selection.
+
+        Two-tier strategy:
+        1. If the fight matches BBChannel's native 3T script (3 alive + inside scripted wave/turn + not high-diff retry),
+           run the exact BBC script at 0 Token with synced animation timing.
+        2. Whenever BBC script does NOT apply (solo, locked NPC breaking the script, formation-restricted team,
+           extra boss/cleanup turns, or high-diff Mooncell retry), engage intelligent VLM tactical analysis
+           so skills, targets, survival cooldowns, and NP chains follow real FGO combat logic!
+        """
         self.turn_count += 1
-        state = self.vision.perceive_battle_main(screen)
+        cur_screen = screen
+        state = self.vision.perceive_battle_main(cur_screen)
         if state.wave != self.last_wave:
             self.last_wave = state.wave
             self.wave_turn = 0
@@ -402,51 +431,99 @@ class AdaptiveBattleEngine:
                  [i + 1 for i, ok in enumerate(state.skills_ready) if ok])
 
         ai_plan: Optional[dict] = None
-        use_tactical_ai = bool(self.tactical_guide_brief)
-        if self.ai.is_ready and (
-            use_tactical_ai
-            or (self.cfg.ai.battle_ai_from_turn > 0 and self.turn_count >= self.cfg.ai.battle_ai_from_turn)
-        ):
-            ai_plan = self.ai.decide_battle_turn(screen, state, guide_brief=self.tactical_guide_brief)
-            if ai_plan and ai_plan.get("reason"):
-                log.info("🧠 [AI高难战术 T%d] %s", self.turn_count, ai_plan.get("reason"))
-
-        # 1. Optional enemy targeting from AI
-        if ai_plan and ai_plan.get("target_enemy") in (1, 2, 3):
-            e_idx = int(ai_plan["target_enemy"]) - 1
-            ex, ey = ENEMY_POS[e_idx]
-            log.info("[AI] 切换攻击目标为 %d 号敌方", e_idx + 1)
-            self.device.touch(ex, ey, delay=0.3)
-
-        # 2. Cast Skills: AI override -> BBC native script -> Local adaptive fallback
         scripted_nps: Optional[List[int]] = None
-        if ai_plan and isinstance(ai_plan.get("skills"), list):
-            for item in ai_plan["skills"]:
-                if isinstance(item, list) and len(item) >= 1:
-                    sk = int(item[0])
-                    tgt = int(item[1]) if len(item) >= 2 and item[1] in (1, 2, 3) else None
-                elif isinstance(item, int):
-                    sk, tgt = item, None
-                else:
-                    continue
-                if 1 <= sk <= 9 and state.skills_ready[sk - 1]:
-                    self._cast_single_skill(sk, state.alive, state.np_values, explicit_target=tgt)
-            # Optional Master Skills commanded by Tactical AI (e.g., Evade / Stun / Heal on Boss NP turn!)
-            if isinstance(ai_plan.get("master_skills"), list):
-                for mitem in ai_plan["master_skills"]:
-                    if isinstance(mitem, list) and len(mitem) >= 1:
-                        ms_idx = int(mitem[0])
-                        mtgt = int(mitem[1]) if len(mitem) >= 2 and mitem[1] in (1, 2, 3) else None
-                    elif isinstance(mitem, int):
-                        ms_idx, mtgt = mitem, None
-                    else:
-                        continue
-                    if 1 <= ms_idx <= 3:
-                        self._cast_master_skill_bbc(9 + ms_idx, [mtgt] if mtgt else [], state)
-        else:
+        used_bbc = False
+        use_tactical_ai = bool(self.tactical_guide_brief)
+        force_ai_turn = self.cfg.ai.battle_ai_from_turn > 0 and self.turn_count >= self.cfg.ai.battle_ai_from_turn
+
+        # Tier 1: Try BBChannel native script first when applicable (0 Token)
+        if not use_tactical_ai and not force_ai_turn:
             used_bbc, scripted_nps = self._run_bbc_turn_skills(state)
             if not used_bbc:
-                # Local adaptive skill order: cast DPS slots first, then NPC/support slot (0 Token)
+                # Refresh screen/state after partial BBC check before handing to AI/fallback
+                refreshed = self._wait_attack_ready(timeout=4.5)
+                if refreshed is not None:
+                    cur_screen = refreshed
+                    state = self.vision.perceive_battle_main(cur_screen)
+
+        # Tier 2: Intelligent AI Battle Analysis whenever BBC script didn't handle this turn
+        if not used_bbc:
+            want_ai = self.ai.is_ready and (
+                use_tactical_ai
+                or force_ai_turn
+                or self.cfg.ai.ai_battle_on_fallback
+            )
+            # Cost-saving gate: skip VLM on trivial cleanup turns with no skills & no NP to decide (after T1)
+            has_decision = (
+                use_tactical_ai
+                or self.turn_count == 1
+                or any(state.skills_ready)
+                or any(nv >= 100 for nv in state.np_values)
+                or not all(self._master_used[:2])
+            )
+            if want_ai and has_decision:
+                ai_plan = self.ai.decide_battle_turn(
+                    cur_screen,
+                    state,
+                    guide_brief=self.tactical_guide_brief,
+                    battle_history=self._battle_history,
+                    turn_number=self.turn_count,
+                )
+                if ai_plan:
+                    tag = "AI高难战术" if use_tactical_ai else "AI战局分析"
+                    reason = str(ai_plan.get("reason", "") or "").strip()
+                    log.info(
+                        "🧠 [%s T%d] 目标=%s | 技能=%s | 御主技=%s | 宝具=%s | 色卡=%s%s",
+                        tag,
+                        self.turn_count,
+                        ai_plan.get("target_enemy"),
+                        ai_plan.get("skills"),
+                        ai_plan.get("master_skills") or [],
+                        ai_plan.get("use_np_slots"),
+                        ai_plan.get("prefer_color", "AUTO"),
+                        f" — {reason}" if reason else "",
+                    )
+                    self._battle_history.append(
+                        f"T{self.turn_count}(波次{state.wave}/{state.total_waves}): "
+                        f"技能={ai_plan.get('skills', [])}, 宝具={ai_plan.get('use_np_slots', [])}, 思路={reason[:90]}"
+                    )
+
+            # 1. Optional enemy targeting from AI
+            if ai_plan and ai_plan.get("target_enemy") in (1, 2, 3):
+                e_idx = int(ai_plan["target_enemy"]) - 1
+                ex, ey = ENEMY_POS[e_idx]
+                log.info("[AI] 切换攻击目标为 %d 号敌方", e_idx + 1)
+                self.device.touch(ex, ey, delay=0.25)
+
+            # 2. Cast Skills: AI tactical plan OR local adaptive fallback (only if AI unavailable)
+            if ai_plan and isinstance(ai_plan.get("skills"), list):
+                for item in ai_plan["skills"]:
+                    if isinstance(item, list) and len(item) >= 1:
+                        sk = int(item[0])
+                        tgt = int(item[1]) if len(item) >= 2 and item[1] in (1, 2, 3) else None
+                    elif isinstance(item, int):
+                        sk, tgt = item, None
+                    else:
+                        continue
+                    if 1 <= sk <= 9 and state.skills_ready[sk - 1]:
+                        self._cast_single_skill(sk, state.alive, state.np_values, explicit_target=tgt)
+                        refreshed = self._wait_attack_ready(timeout=4.5)
+                        if refreshed is not None:
+                            state = self.vision.perceive_battle_main(refreshed)
+                # Optional Master Skills commanded by AI (e.g., Evade / Stun / Heal / Burst)
+                if isinstance(ai_plan.get("master_skills"), list):
+                    for mitem in ai_plan["master_skills"]:
+                        if isinstance(mitem, list) and len(mitem) >= 1:
+                            ms_idx = int(mitem[0])
+                            mtgt = int(mitem[1]) if len(mitem) >= 2 and mitem[1] in (1, 2, 3) else None
+                        elif isinstance(mitem, int):
+                            ms_idx, mtgt = mitem, None
+                        else:
+                            continue
+                        if 1 <= ms_idx <= 3:
+                            self._cast_master_skill_bbc(9 + ms_idx, [mtgt] if mtgt else [], state)
+            elif ai_plan is None:
+                # Offline / budget-capped fallback: cast DPS slots first, then NPC/support slot (0 Token)
                 slot_order: List[int] = []
                 for s in self.cfg.gameplay.prefer_dps_slots:
                     if s in (1, 2, 3) and s not in slot_order:
@@ -464,16 +541,17 @@ class AdaptiveBattleEngine:
                         sk_num = (slot - 1) * 3 + offset + 1
                         if state.skills_ready[sk_num - 1]:
                             self._cast_single_skill(sk_num, state.alive, state.np_values)
-                            scr_now = self.device.snapshot()
-                            scene_now, _ = self.vision.detect_scene(scr_now)
-                            if scene_now != Scene.BATTLE_MAIN:
+                            refreshed = self._wait_attack_ready(timeout=4.5)
+                            if refreshed is None:
                                 break
-                            state = self.vision.perceive_battle_main(scr_now)
+                            state = self.vision.perceive_battle_main(refreshed)
 
                 self._cast_master_skills(state)
 
-        # 3. Refresh state before clicking Attack
-        scr_pre = self.device.snapshot()
+        # 3. Wait until BATTLE_MAIN is genuinely settled before clicking Attack (prevents skipped Attack / duplicate turns!)
+        scr_pre = self._wait_attack_ready(timeout=5.5)
+        if scr_pre is None:
+            scr_pre = self.device.snapshot()
         scene_pre, _ = self.vision.detect_scene(scr_pre)
         if scene_pre == Scene.BATTLE_MAIN:
             state = self.vision.perceive_battle_main(scr_pre)
@@ -481,13 +559,14 @@ class AdaptiveBattleEngine:
         elif scene_pre != Scene.BATTLE_CARDS:
             return
 
-        # Wait for card selection screen
+        # Wait for card selection screen AND let the 5 command cards finish flying in before reading!
         card_screen = None
-        for _ in range(14):
+        for _ in range(18):
             s = self.device.snapshot()
             sc, _ = self.vision.detect_scene(s)
             if sc == Scene.BATTLE_CARDS:
-                card_screen = s
+                time.sleep(0.42)
+                card_screen = self.device.snapshot()
                 break
             time.sleep(0.12)
 
@@ -511,12 +590,8 @@ class AdaptiveBattleEngine:
             if state is not None:
                 if not state.alive[s - 1]:
                     return False
-                nv = state.np_values[s - 1]
-                if nv >= 100:
-                    return True
-                if nv > 0:
-                    # Digit OCR read a concrete partial NP (e.g. 54%, 74%) -> definitely not full
-                    return False
+                # Trust structured NP% read from BATTLE_MAIN (prevents false-positive NP clicks at 0% NP!)
+                return state.np_values[s - 1] >= 100
             return bool(np_visual_ready[s - 1])
 
         np_slots_to_use: List[int] = []

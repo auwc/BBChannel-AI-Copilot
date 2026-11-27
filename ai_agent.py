@@ -538,7 +538,7 @@ class FGOAIAgent:
         return brief
 
     # ------------------------------------------------------------------
-    # 4. Hard-Battle Tactical Brain (with optional Mooncell Walkthrough Brief)
+    # 4. Intelligent Battle Tactical Brain (Fallback / Special / High-Diff)
     # ------------------------------------------------------------------
     def decide_battle_turn(
         self,
@@ -546,32 +546,47 @@ class FGOAIAgent:
         state: BattleState,
         cards: Optional[List[CardInfo]] = None,
         guide_brief: str = "",
+        battle_history: Optional[List[str]] = None,
+        turn_number: int = 1,
     ) -> Optional[Dict[str, Any]]:
         guide_block = (
             f"\n\n【本关高难攻略要点（务必严格遵守！）】\n{guide_brief}\n"
             if guide_brief
             else ""
         )
+        history_block = (
+            "\n\n【本场前几回合已执行决策】\n" + "\n".join(battle_history[-4:]) + "\n"
+            if battle_history
+            else ""
+        )
         system_prompt = (
-            "你是 FGO 高难战斗战术 AI。当前处于高难/机制幕间物语战斗中（可能存在锁 NPC 助战、单挑、Boss 高血量/Break 血条、回避/无敌/特殊耐性/满气槽宝具等情况）。\n"
-            "请结合截图（仔细看敌方血量、气槽格数、头上 Buff 图标、己方血量与 NP）和结构化状态，决定本回合的最优战术动作。\n"
+            "你是精通 FGO（命运-冠位指定）实战的战术 AI。当前处于 AI 接管的幕间物语/强化任务战斗中"
+            "（可能是单挑、锁 NPC 助战、编制限制换队、常规 3T 轴外的残局 Boss 或高难关卡）。\n"
+            "请先仔细阅读当前战斗截图：\n"
+            "1) 我方前排 1/2/3 号位分别是哪几位从者（区分主力输出打手 vs 辅助拐 vs NPC）、各自剩余血量、NP%、技能图标含义；\n"
+            "2) 当前波次（道中面 vs 最终 Boss 面）、敌方各目标职阶/剩余血量/充能气槽格数/Break 血条/头上 Buff（无敌、回避、战续、耐性、嘲讽等）。\n"
+            "严格按 FGO 实战逻辑决策，绝不无脑乱按所有技能：\n"
+            "- 【技能释放顺序与目标】辅助增伤/充能技能优先给主力打手（若目标 NP 已 ≥100% 且该技能纯充能无增伤则别浪费）；先加攻/魔放/降防，再放宝具；\n"
+            "- 【保命技能按需留手】若敌方气槽未满且我方血量健康，不要在 T1 把回避/无敌/战续/眩晕/回血全交光！若敌方气槽已满（下回合放宝具）或我方濒死，立刻开己方或御主保命/减气/眩晕技能；\n"
+            "- 【波次与宝具规划】道中面（wave < total_waves）残血小怪能平A收掉时，尽量保留宝具和核心增伤留给最终 Boss 面；若敌方存在无敌/回避且我方无贯通，务必留宝具（use_np_slots=[]）先平A破次数或打蓝卡攒NP；\n"
+            "- 【宝具连锁顺序】use_np_slots 按释放先后排列：辅助/降防/加攻宝具放前面，主力伤害宝具放后面吃 OC 与连锁增伤！\n"
+            "- 【精准集火与色卡】优先集火职阶克制/短气槽高威胁/残血可收割的敌人；缺 NP 选 'A'，全力爆发选 'B'，打星/绿卡打手选 'Q'，常规选 'AUTO'。\n"
             f"{guide_block}"
+            f"{history_block}"
             "严格只输出一个 JSON 对象：\n"
             "{\n"
             '  "target_enemy": 1或2或3或null (从左到右1~3号敌方目标，null表示不切换),\n'
-            '  "skills": [[技能编号1~9, 己方目标1~3或null], ...], (只选 ready_skills 里的技能；若回避/无敌/战续/回血需留给敌方宝具回合，本回合不要交！),\n'
-            '  "master_skills": [[御主技能1~3, 己方目标1~3或null], ...], (可选，敌方气槽满格即将放宝具时可交御主回避/眩晕/回血，平时留空[]),\n'
-            '  "use_np_slots": [1, 2, ...], (本回合要释放宝具的己方位置1~3，留空[]表示本回合保留宝具),\n'
+            '  "skills": [[技能编号1~9, 己方目标1~3或null], ...], (严格只选 ready_skills_1_to_9 里的技能；无目标/全体技能目标填 null；需留手的保命技不要放入),\n'
+            '  "master_skills": [[御主技能1~3, 己方目标1~3或null], ...], (可选，保命/斩杀爆发时使用，平时留空[]),\n'
+            '  "use_np_slots": [1, 2, ...], (按释放先后顺序填写本回合要放宝具的己方位置1~3，只选本回合释放技能后预计满100%NP的位置，留空[]表示本回合保留宝具),\n'
             '  "prefer_color": "B"|"A"|"Q"|"AUTO",\n'
-            '  "reason": "简短中文战术说明"\n'
-            "}\n"
-            "注意：\n"
-            "- 如果敌方存在无敌/回避且我方无贯通，务必保留宝具（use_np_slots=[]），先平A拖回合或打蓝卡攒NP。\n"
-            "- 如果敌方气槽已满（下回合放宝具），优先开启己方回避/无敌/战续/减气/眩晕等保命技能或御主保命技能！\n"
-            "- 优先集火残血、威胁大或攻略要求先打的敌人。\n"
-            "- 只从 ready_skills_1_to_9 中选择技能，不要瞎编未就绪技能。"
+            '  "reason": "简明中文战术逻辑（如：识别阵容+为什么交/留这些技能与宝具）"\n'
+            "}"
         )
-        payload: Dict[str, Any] = {"battle_state": state.summary_dict()}
+        payload: Dict[str, Any] = {
+            "turn": turn_number,
+            "battle_state": state.summary_dict(),
+        }
         if cards:
             payload["cards"] = [
                 {
@@ -583,5 +598,5 @@ class FGOAIAgent:
                 }
                 for c in cards
             ]
-        user_prompt = f"当前战场结构化状态：\n{json.dumps(payload, ensure_ascii=False)}\n请输出本回合战术 JSON。"
+        user_prompt = f"当前战场结构化状态：\n{json.dumps(payload, ensure_ascii=False)}\n请结合截图输出本回合最优战术 JSON。"
         return self._ask_vlm(system_prompt, user_prompt, screen, tag="battle", add_grid=False)
