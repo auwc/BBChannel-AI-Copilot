@@ -1,14 +1,14 @@
 {
     "bbc_root": "..",
     "device": {
-        "backend": "adb",
+        "backend": "auto",
         "adb_serial": "127.0.0.1:7555",
         "adb_path": "",
         "mumu_install_path": "",
         "mumu_index": 0,
         "mumu_pkg": "com.bilibili.fatego",
         "touch_jitter_px": 6,
-        "action_delay": 0.25
+        "action_delay": 0.12
     },
     "gameplay": {
         "server": "CH",
@@ -36,7 +36,7 @@
         "high_diff_guide_on_fail": true,
         "guide_wiki_url": "https://fgo.wiki/api.php",
         "max_fail_retries": 2,
-        "loop_interval": 0.6
+        "loop_interval": 0.3
     },
     "ai": {
         "enabled": true,

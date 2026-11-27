@@ -212,7 +212,7 @@ class AdaptiveBattleEngine:
             return SKILL_TARGET_POS2[min(pos_idx, 1)]
         return SKILL_TARGET_POS3[min(slot_1_to_3 - 1, 2)]
 
-    def _wait_attack_ready(self, timeout: float = 6.0) -> Optional[np.ndarray]:
+    def _wait_attack_ready(self, timeout: float = 5.0) -> Optional[np.ndarray]:
         t0 = time.time()
         while time.time() - t0 < timeout:
             scr = self.device.snapshot()
@@ -222,7 +222,7 @@ class AdaptiveBattleEngine:
             if scene != Scene.UNKNOWN:
                 return None
             # Tap safe empty area to accelerate skill animation
-            self.device.touch(BTN_SKIP_ANIM[0], BTN_SKIP_ANIM[1], delay=0.25)
+            self.device.touch(BTN_SKIP_ANIM[0], BTN_SKIP_ANIM[1], delay=0.14)
         return None
 
     def _cast_single_skill(
@@ -238,13 +238,13 @@ class AdaptiveBattleEngine:
             return False
 
         log.info("施放技能 #%d (slot=%d)", skill_idx_1_to_9, idx // 3 + 1)
-        self.device.touch_rect(SKILL_POS[idx], delay=0.45)
+        self.device.touch_rect(SKILL_POS[idx], delay=0.22)
 
         scr = self.device.snapshot()
         # Case 1: Skill unavailable notice (e.g., already full HP / condition unmet)
         if self.vision.has_skill_not_available(scr).found:
             log.info("技能 #%d 提示不可用，关闭弹窗", skill_idx_1_to_9)
-            self.device.touch_rect((860, 810, 1060, 880), delay=0.3)
+            self.device.touch_rect((860, 810, 1060, 880), delay=0.18)
             return False
 
         # Case 2: Target selection modal or special multi-option modal appeared (close X visible)
@@ -253,22 +253,23 @@ class AdaptiveBattleEngine:
             target_slot = self._choose_target_slot(alive, np_values, preferred_slot=explicit_target)
             target_rect = self._target_rect_for_slot(target_slot, alive)
             log.info("检测到技能目标/选项弹窗 -> 选择目标 %d 号位", target_slot)
-            self.device.touch_rect(target_rect, delay=0.45)
+            self.device.touch_rect(target_rect, delay=0.22)
 
-            # Re-check: if modal is STILL open (e.g. 2-option special servant skill), click left option
-            scr2 = self.device.snapshot()
-            mx2 = self.vision.has_modal_close_x(scr2)
-            if mx2.found:
-                log.info("检测到二级特殊技能选项 -> 选择默认选项 1")
-                self.device.touch_rect(MODAL_2OPT_POS[0], delay=0.45)
-                scr3 = self.device.snapshot()
-                mx3 = self.vision.has_modal_close_x(scr3)
-                if mx3.found:
-                    log.warning("弹窗仍未关闭，点击关闭按钮避免卡死")
-                    self.device.touch(mx3.center[0], mx3.center[1], delay=0.3)
-                    return False
+            # Re-check for rare 2-level special skill modals (skip extra snapshot on scripted explicit targets)
+            if explicit_target is None:
+                scr2 = self.device.snapshot()
+                mx2 = self.vision.has_modal_close_x(scr2)
+                if mx2.found:
+                    log.info("检测到二级特殊技能选项 -> 选择默认选项 1")
+                    self.device.touch_rect(MODAL_2OPT_POS[0], delay=0.22)
+                    scr3 = self.device.snapshot()
+                    mx3 = self.vision.has_modal_close_x(scr3)
+                    if mx3.found:
+                        log.warning("弹窗仍未关闭，点击关闭按钮避免卡死")
+                        self.device.touch(mx3.center[0], mx3.center[1], delay=0.18)
+                        return False
 
-        self._wait_attack_ready(timeout=5.5)
+        self._wait_attack_ready(timeout=4.8)
         return True
 
     def _cast_master_skills(self, state: BattleState) -> None:
@@ -476,19 +477,19 @@ class AdaptiveBattleEngine:
         scene_pre, _ = self.vision.detect_scene(scr_pre)
         if scene_pre == Scene.BATTLE_MAIN:
             state = self.vision.perceive_battle_main(scr_pre)
-            self.device.touch_rect(BTN_ATTACK, delay=1.1)
+            self.device.touch_rect(BTN_ATTACK, delay=0.55)
         elif scene_pre != Scene.BATTLE_CARDS:
             return
 
         # Wait for card selection screen
         card_screen = None
-        for _ in range(8):
+        for _ in range(14):
             s = self.device.snapshot()
             sc, _ = self.vision.detect_scene(s)
             if sc == Scene.BATTLE_CARDS:
                 card_screen = s
                 break
-            time.sleep(0.3)
+            time.sleep(0.12)
 
         if card_screen is None:
             log.warning("点击 Attack 后未进入选卡界面，跳过本回合选卡")
@@ -549,26 +550,26 @@ class AdaptiveBattleEngine:
             [(c.index + 1, c.color, f"adv={c.advantage}", f"star={c.crit_star}", f"grp={c.servant_cluster}") for c in cards],
         )
 
-        # Click NPs first, then Command Cards
+        # Click NPs first, then Command Cards (fast BBC-like cadence!)
         for s in np_slots_to_use:
-            self.device.touch_rect(NP_CARD_POS[s - 1], delay=0.22)
+            self.device.touch_rect(NP_CARD_POS[s - 1], delay=0.12)
         for ci in cmd_indices:
-            self.device.touch_rect(COMMAND_CARD_POS[ci], delay=0.22)
+            self.device.touch_rect(COMMAND_CARD_POS[ci], delay=0.12)
 
-        # Safety verify: if still on BATTLE_CARDS (e.g., an NP was actually unavailable/sealed),
-        # fill remaining clicks with unchosen normal command cards so we never deadlock!
-        time.sleep(0.5)
-        check_scr = self.device.snapshot()
-        sc, _ = self.vision.detect_scene(check_scr)
-        if sc == Scene.BATTLE_CARDS:
-            log.warning("仍在选卡界面（可能宝具未满或被封印），自动补点剩余普通指令卡")
-            remaining = [c.index for c in cards if c.index not in cmd_indices and not c.sealed]
-            remaining += [c.index for c in cards if c.index not in cmd_indices and c.index not in remaining]
-            for ci in remaining[:3]:
-                self.device.touch_rect(COMMAND_CARD_POS[ci], delay=0.2)
-                s2 = self.device.snapshot()
-                if self.vision.detect_scene(s2)[0] != Scene.BATTLE_CARDS:
-                    break
+        # Safety verify: only re-check when an NP card was clicked (in case NP was sealed/unready)
+        if np_slots_to_use:
+            time.sleep(0.32)
+            check_scr = self.device.snapshot()
+            sc, _ = self.vision.detect_scene(check_scr)
+            if sc == Scene.BATTLE_CARDS:
+                log.warning("仍在选卡界面（可能宝具未满或被封印），自动补点剩余普通指令卡")
+                remaining = [c.index for c in cards if c.index not in cmd_indices and not c.sealed]
+                remaining += [c.index for c in cards if c.index not in cmd_indices and c.index not in remaining]
+                for ci in remaining[:3]:
+                    self.device.touch_rect(COMMAND_CARD_POS[ci], delay=0.12)
+                    s2 = self.device.snapshot()
+                    if self.vision.detect_scene(s2)[0] != Scene.BATTLE_CARDS:
+                        break
 
 
 class InterludeRunner:

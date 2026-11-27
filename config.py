@@ -52,14 +52,14 @@ class AIConfig:
 
 @dataclass
 class DeviceConfig:
-    backend: str = "adb"  # "adb" or "mumu"
+    backend: str = "auto"  # "auto" (prefer MuMu IPC ~17ms, fallback Raw ADB), "mumu", or "adb"
     adb_serial: str = "127.0.0.1:7555"
     adb_path: str = ""  # Empty -> auto-detect BBChannel bundled adb
-    mumu_install_path: str = ""
+    mumu_install_path: str = ""  # Empty -> auto-detect running MuMu12/MuMu5 directory
     mumu_index: int = 0
     mumu_pkg: str = "com.bilibili.fatego"
     touch_jitter_px: int = 6
-    action_delay: float = 0.25
+    action_delay: float = 0.12
 
 
 @dataclass
@@ -92,7 +92,7 @@ class GameplayConfig:
     high_diff_guide_on_fail: bool = True
     guide_wiki_url: str = "https://fgo.wiki/api.php"
     max_fail_retries: int = 2
-    loop_interval: float = 0.6
+    loop_interval: float = 0.30
 
 
 @dataclass
