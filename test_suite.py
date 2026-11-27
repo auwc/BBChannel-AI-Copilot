@@ -352,6 +352,38 @@ class TestAIInterlude(unittest.TestCase):
         # First click must be BTN_RUN_AGAIN_CLOSE (left '关闭' button around x=510..750, NOT right '连续出击'!)
         self.assertTrue(500 <= touches[0][0] <= 760 and 805 <= touches[0][1] <= 895)
 
+    def test_stage_banner_color_classifier_brown_vs_green(self) -> None:
+        from vision import classify_stage_top_quest
+
+        # Synthetic brown Interlude banner at slot 0 (BGR: B=40, G=95, R=155 -> warm brown + cream body)
+        brown_scr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        brown_scr[170:260, 1100:1700] = (40, 95, 155)
+        brown_scr[260:360, 1100:1700] = (170, 185, 195)
+        self.assertEqual(classify_stage_top_quest(brown_scr), "interlude")
+
+        # Synthetic green Free Quest banner at slot 0 (BGR: B=60, G=140, R=35 -> emerald green + cream body)
+        green_scr = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        green_scr[170:260, 1100:1700] = (60, 140, 35)
+        green_scr[260:360, 1100:1700] = (170, 185, 195)
+        self.assertEqual(classify_stage_top_quest(green_scr), "free_quest")
+
+        # Empty dark map background -> unknown (no false positive!)
+        empty_scr = np.full((1080, 1920, 3), 40, dtype=np.uint8)
+        self.assertEqual(classify_stage_top_quest(empty_scr), "unknown")
+
+        # Validate on real captured screenshots in debug_logs if present
+        real_interlude = APP_DIR / "debug_logs" / "20261126_204220_nav.jpg"
+        if real_interlude.is_file():
+            img = imread_unicode(real_interlude)
+            assert img is not None
+            self.assertEqual(classify_stage_top_quest(img), "interlude")
+
+        real_free = APP_DIR / "debug_logs" / "20261126_203650_nav.jpg"
+        if real_free.is_file():
+            img = imread_unicode(real_free)
+            assert img is not None
+            self.assertEqual(classify_stage_top_quest(img), "free_quest")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

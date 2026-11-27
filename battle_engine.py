@@ -44,6 +44,7 @@ from vision import (
     CardInfo,
     Scene,
     VisionEngine,
+    classify_stage_top_quest,
     frame_diff_score,
 )
 
@@ -916,19 +917,27 @@ class InterludeRunner:
             elif scene == Scene.INTERLUDE_MENU:
                 m_inter = self.vision.match(screen, self.vision.ipath("gotoInterlude.png"), roi=(0, 80, 360, 320), threshold=0.75)
                 if m_inter.found:
-                    # We are INSIDE a chapter stage (which can contain BOTH Interludes AND normal Free Quests!).
-                    # NEVER blindly click AP.png here, because after the Interlude finishes, AP.png will match
-                    # normal Free Quests ("自由关卡") and accidentally farm Free Quests instead of returning!
-                    if self._stage_quest_attempts < 2 and self.ai.is_ready:
+                    # We are INSIDE a chapter stage (which can contain BOTH brown Interludes AND green Free Quests!).
+                    # First use 0-Token color classification on slot 0 (Interlude=brown, Free Quest=green):
+                    top_kind = classify_stage_top_quest(screen)
+                    if top_kind == "free_quest":
+                        log.info("🛡️ [颜色识别] 章节舞台最上方是绿色『自由关卡』（本舞台幕间已清空）-> 0 Token 点击左上角『前往幕间物语』返回总列表！")
+                        self._stage_quest_attempts = 0
+                        self.device.touch(m_inter.center[0], m_inter.center[1], delay=1.5)
+                    elif top_kind == "interlude" and self._stage_quest_attempts < 2:
                         self._stage_quest_attempts += 1
-                        log.info("已在幕间舞台 -> 交由 AI 严格区分『幕间物语』与『自由关卡』(第 %d 次)", self._stage_quest_attempts)
+                        log.info("🎯 [颜色识别] 章节舞台最上方是棕色『幕间物语』-> 0 Token 直接点击进入 (第 %d 次)！", self._stage_quest_attempts)
+                        self.device.touch(1400, 270, delay=1.6)
+                    elif self._stage_quest_attempts < 2 and self.ai.is_ready:
+                        self._stage_quest_attempts += 1
+                        log.info("已在幕间舞台（颜色未命中常规棕/绿）-> 交由 AI 严格区分『幕间物语』与『自由关卡』(第 %d 次)", self._stage_quest_attempts)
                         act = self.ai.resolve_unknown_or_menu(
                             screen,
                             "当前处于某章节的舞台关卡列表界面（左上角有『前往幕间物语』返回按钮）。"
-                            "请注意严格区分『幕间物语』和普通『自由关卡』："
-                            "1. 只有当右侧列表中明确存在未通关的『幕间物语』关卡（带『幕间物语』/『强化关卡』标签，或带『新!』/『NEW』且有从者头像/剧情标题的关卡）时，才点击该幕间物语关卡条目进入！"
-                            "2. 严禁点击普通『自由关卡』(Free Quest) 或已标注 CLEAR 的关卡！"
-                            "3. 如果右侧已经没有任何未通关的『幕间物语』关卡（例如只剩下普通自由关卡），请直接点击左上角『前往幕间物语』按钮返回幕间总列表！",
+                            "请注意严格区分『幕间物语』(棕色横幅) 和普通『自由关卡』(绿色横幅)："
+                            "1. 只有当右侧列表中明确存在未通关的棕色『幕间物语』关卡时，才点击该幕间物语关卡条目进入！"
+                            "2. 严禁点击绿色普通『自由关卡』(Free Quest) 或已标注 CLEAR 的关卡！"
+                            "3. 如果右侧已经没有任何未通关的『幕间物语』关卡（例如只剩下绿色自由关卡），请直接点击左上角『前往幕间物语』按钮返回幕间总列表！",
                         )
                         if not self._handle_ai_action(act):
                             return "done"

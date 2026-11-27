@@ -44,7 +44,15 @@ from ai_agent import FGOAIAgent, currency_symbol
 from battle_engine import InterludeRunner
 from config import APP_DIR, DEFAULT_CONFIG_PATH, AppConfig, load_config, save_default_config
 from device import BaseDevice, create_device
-from vision import BTN_MODAL_EXIT, BTN_RECONNECT, Scene, VisionEngine, frame_diff_score, imread_unicode
+from vision import (
+    BTN_MODAL_EXIT,
+    BTN_RECONNECT,
+    Scene,
+    VisionEngine,
+    classify_stage_top_quest,
+    frame_diff_score,
+    imread_unicode,
+)
 
 log = logging.getLogger("fgo_ai.supervisor")
 
@@ -760,8 +768,13 @@ class BBCSupervisor:
             if scene == Scene.INTERLUDE_GOTO_STAGE:
                 return "interlude_guard:检测到幕间总列表(前往故事的舞台)"
             if scene == Scene.INTERLUDE_MENU:
-                # Chapter stage map with top-left '前往幕间物语' -> immediately filter Free Quests!
+                # Chapter stage map with top-left '前往幕间物语' -> color-check brown Interlude vs green Free Quest (0 Token)!
                 if self.vision.match(scr, self.vision.ipath("gotoInterlude.png"), roi=(0, 80, 360, 320), threshold=0.75).found:
+                    top_kind = classify_stage_top_quest(scr)
+                    if top_kind == "free_quest":
+                        return "interlude_guard:章节舞台仅剩绿色『自由关卡』，立刻退回幕间总列表"
+                    if top_kind == "interlude":
+                        return "interlude_guard:章节舞台检测到棕色『幕间物语』，0-Token 安全点入并交还"
                     return "interlude_guard:检测到章节舞台防误点自由关卡"
 
         if self.preempt_stuck_s <= 0:
