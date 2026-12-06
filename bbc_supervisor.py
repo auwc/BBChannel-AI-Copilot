@@ -424,36 +424,34 @@ class BBCWindowController:
             self._btn_cache = None
 
         # --- Slow path: full sweep over the lower frame ---
-        best_start, best_stop = -1.0, -1.0
-        loc_start, loc_stop = (0, 0), (0, 0)
-        sz_of = {True: 0, False: 0}
+        # start/stop are the SAME circular button differing only in the centre glyph, so at the
+        # button's real location one of them wins by a margin. The old code took each template's
+        # GLOBAL maximum independently and then compared their locations — on the current BBC
+        # build those two maxima land ~270px apart (start peaks on a small-scale false positive,
+        # stop peaks on the real button), which tripped the 'start/stop 指向不同位置' refusal and
+        # made EVERY state query return None -> the supervisor could never resume BBC. Fix: match
+        # the two templates JOINTLY (per-pixel max) so the winner is decided at one real location.
+        best_joint = -1.0
+        best_loc = (0, 0)
+        best_sz = 0
+        running = False
         for sz in (55, 68, 82, 96, 112, 130, 150, 170):
             if gray.shape[0] < sz or gray.shape[1] < sz:
                 continue
             r_st = cv2.matchTemplate(gray, cv2.resize(st_core, (sz, sz)), cv2.TM_CCOEFF_NORMED)
             r_sp = cv2.matchTemplate(gray, cv2.resize(sp_core, (sz, sz)), cv2.TM_CCOEFF_NORMED)
-            _, vs, _, ls = cv2.minMaxLoc(r_st)
-            _, vp, _, lp = cv2.minMaxLoc(r_sp)
-            if float(vs) > best_start:
-                best_start, loc_start, sz_of[False] = float(vs), ls, sz
-            if float(vp) > best_stop:
-                best_stop, loc_stop, sz_of[True] = float(vp), lp, sz
-
-        running = best_stop >= best_start
-        best_v, best_loc, best_sz = (best_stop, loc_stop, sz_of[True]) if running else (best_start, loc_start, sz_of[False])
-        other_v, other_loc = (best_start, loc_start) if running else (best_stop, loc_stop)
-        log.debug(
-            "BBC 按钮状态检测: start=%.3f@%s stop=%.3f@%s -> running=%s (sz=%d)",
-            best_start, loc_start, best_stop, loc_stop, running, best_sz,
-        )
-        if best_v < self._BTN_SCORE_MIN:
-            return None, None
-        # Both templates are the same circle with a different glyph: if the loser also scores high
-        # but points somewhere else, the frame is ambiguous (busy UI) -> refuse to guess.
-        if other_v >= self._BTN_SCORE_MIN and (
-            abs(other_loc[0] - best_loc[0]) > 60 or abs(other_loc[1] - best_loc[1]) > 60
-        ):
-            log.debug("BBC 按钮状态不可信（start/stop 指向不同位置），放弃本次判定")
+            _, v, _, l = cv2.minMaxLoc(np.maximum(r_st, r_sp))
+            if float(v) > best_joint:
+                best_joint = float(v)
+                best_loc = (int(l[0]), int(l[1]))
+                best_sz = sz
+                running = float(r_sp[l[1], l[0]]) >= float(r_st[l[1], l[0]])
+                log.debug(
+                    "BBC 按钮候选: sz=%d joint=%.3f start=%.3f stop=%.3f @%s -> running=%s",
+                    sz, best_joint, float(r_st[l[1], l[0]]), float(r_sp[l[1], l[0]]), best_loc, running,
+                )
+        log.debug("BBC 按钮状态检测: joint=%.3f @%s (sz=%d) -> running=%s", best_joint, best_loc, best_sz, running)
+        if best_joint < self._BTN_SCORE_MIN:
             return None, None
         self._btn_cache = (best_loc[0], best_loc[1] + y0, best_sz)
         return running, self._to_client_xy(main_hwnd, best_loc, best_sz, y0)
