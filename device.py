@@ -157,7 +157,7 @@ class AdbDevice(BaseDevice):
 
     def _run(self, args: Sequence[str], timeout: float = 15.0, binary: bool = False) -> bytes:
         cmd = [self.adb_path]
-        if self.serial and args[0] not in ("connect", "devices", "start-server", "kill-server"):
+        if self.serial and args[0] not in ("connect", "disconnect", "devices", "start-server", "kill-server"):
             cmd.extend(["-s", self.serial])
         cmd.extend(args)
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -174,13 +174,50 @@ class AdbDevice(BaseDevice):
             raise RuntimeError(f"ADB 命令失败 ({' '.join(cmd)}): {err or out}")
         return proc.stdout
 
+    def _is_online_in_devices(self, devices_out: str) -> bool:
+        for line in devices_out.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] == self.serial and parts[1] == "device":
+                return True
+        return False
+
     def connect(self) -> None:
         log.info("使用 ADB 连接设备: %s (adb=%s)", self.serial, self.adb_path)
         if ":" in self.serial:
             out = self._run(["connect", self.serial]).decode("utf-8", errors="ignore").strip()
             log.info("adb connect 输出: %s", out)
         devices_out = self._run(["devices"]).decode("utf-8", errors="ignore")
-        if self.serial not in devices_out or f"{self.serial}\toffline" in devices_out:
+        if not self._is_online_in_devices(devices_out) and ":" in self.serial:
+            # Stale MuMu ADB sockets frequently stay stuck in 'offline' even though `adb connect` says
+            # 'already connected'. Explicitly disconnect + reconnect (and kill-server as last resort).
+            log.warning("⚠️ 检测到设备 %s 离线/异常，尝试 adb disconnect + 重连自愈...", self.serial)
+            try:
+                self._run(["disconnect", self.serial], timeout=8.0)
+            except Exception:
+                pass
+            time.sleep(0.4)
+            try:
+                out2 = self._run(["connect", self.serial], timeout=10.0).decode("utf-8", errors="ignore").strip()
+                log.info("adb 重连输出: %s", out2)
+            except Exception:
+                pass
+            time.sleep(0.4)
+            devices_out = self._run(["devices"]).decode("utf-8", errors="ignore")
+            if not self._is_online_in_devices(devices_out):
+                log.warning("⚠️ disconnect 重连后仍离线，尝试重启 adb server 并重连 %s...", self.serial)
+                try:
+                    self._run(["kill-server"], timeout=8.0)
+                except Exception:
+                    pass
+                time.sleep(0.8)
+                try:
+                    out3 = self._run(["connect", self.serial], timeout=12.0).decode("utf-8", errors="ignore").strip()
+                    log.info("adb kill-server 后重连输出: %s", out3)
+                except Exception:
+                    pass
+                time.sleep(0.5)
+                devices_out = self._run(["devices"]).decode("utf-8", errors="ignore")
+        if not self._is_online_in_devices(devices_out):
             raise RuntimeError(
                 f"未检测到在线设备 {self.serial}。\n当前 adb devices:\n{devices_out}\n"
                 "请确认模拟器已启动并开启了 ADB 调试。"
