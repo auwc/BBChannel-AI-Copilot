@@ -56,6 +56,7 @@ from vision import (
     BTN_RECONNECT,
     Scene,
     VisionEngine,
+    analyze_team_slots,
     classify_stage_top_quest,
     frame_diff_score,
     imread_unicode,
@@ -74,6 +75,10 @@ BBC_PROC_NAMES = {"bbchannel.exe", "bbchannel_debug.exe"}
 INTERLUDE_GUARD_STOP_BBC_MARKERS = (
     "仅剩绿色『自由关卡』",
     "防误点自由关卡",
+    "强化任务",
+    "每日任务",
+    "迦勒底之门",
+    "连续出击",
 )
 
 
@@ -723,6 +728,21 @@ class BBCWindowController:
                         pend[0].title, time.time() - t0,
                     )
                     return True
+            # When STOPPING BBC (want=False), clicking '停止' makes BBC raise a modal '脚本停止！'
+            # ('用户退出') MessageBox. While that dialog stays open, the circular button remains
+            # stuck on '停止' (running=True) — dismissing it here lets BBC finish stopping cleanly
+            # instead of timing out as '按钮不可点' and fooling _monitor_step into thinking the user stopped it!
+            if not want and bbc_pid:
+                for sdlg in self.find_bbc_dialogs(bbc_pid):
+                    if any(k in (sdlg.title + sdlg.body) for k in ("脚本停止", "任务结束", "用户退出")):
+                        log.info(
+                            "✅ BBChannel 已响应『停止』并弹出 %r，自动点『OK/确定』完成停止（用时 %.1fs）",
+                            sdlg.title, time.time() - t0,
+                        )
+                        self.dismiss_dialog(sdlg, preference="ok")
+                        time.sleep(0.45)
+                        if self.is_bbc_running(main_hwnd) is not True:
+                            return True
             time.sleep(0.35)
         return False
 
@@ -791,11 +811,24 @@ class BBCWindowController:
         state_now = self.is_bbc_running(main_hwnd)
         if state_now is want_running:
             return True
-        # A dialog that appeared after the click means the click landed; another click would
-        # land ON the dialog and press whatever button sits under the cursor.
-        if bbc_pid and self.find_bbc_dialogs(bbc_pid):
-            log.info("✅ 点击后 BBChannel 弹出确认窗口，视为点击已被接受，不再补点。")
-            return True
+        # When STARTING BBC (want_running=True), a dialog appearing after the click means the click
+        # landed; another click would land ON the dialog.
+        # When STOPPING BBC (want_running=False), a blocking MessageBox (e.g. '队伍配置错误！') means
+        # BBC is STILL running and modal-blocked — press OK on the dialog first so BBC's main window
+        # unblocks and can actually be stopped!
+        if bbc_pid:
+            blocking_dlgs = self.find_bbc_dialogs(bbc_pid)
+            if blocking_dlgs:
+                if want_running:
+                    log.info("✅ 点击后 BBChannel 弹出确认窗口，视为点击已被接受，不再补点。")
+                    return True
+                for bdlg in blocking_dlgs:
+                    log.info("停止 BBC 前先点『OK/确定』关闭阻塞弹窗 %r，解除主窗口锁定...", bdlg.title)
+                    self.dismiss_dialog(bdlg, preference="ok")
+                time.sleep(0.45)
+                if self.is_bbc_running(main_hwnd) is False:
+                    log.info("✅ 关闭弹窗后 BBChannel 已处于停止状态。")
+                    return True
         if not allow_real_mouse:
             log.warning("后台点击未生效，且已禁用真实鼠标兜底，本次放弃。")
             return False
@@ -871,6 +904,7 @@ class BBCSupervisor:
 
         self.enabled = True
         self.interlude_guard = bool(cfg.gameplay.interlude_guard)
+        self.auto_build_restricted_team = bool(cfg.gameplay.auto_build_restricted_team)
         self.in_takeover = False
         self.takeover_count = 0
         self.status_text = "等待 BBChannel 启动..."
@@ -883,6 +917,9 @@ class BBCSupervisor:
         self._last_peek_time = 0.0
         self._peek_scene_since: Optional[float] = None
         self._peek_last_frame = None
+        # Timestamp of last no-stop handback at ASSIST_SELECT: uses a shorter (~5s) stuck threshold
+        # so if BBChannel's internal loop was out of sync with ASSIST_SELECT, we rescue quickly.
+        self._post_handback_assist_at: float = 0.0
 
         # Deferred start: set when BBC could not be started because the screen was locked or the
         # user was actively typing. monitor_loop retries once the desktop is usable again.
@@ -905,6 +942,11 @@ class BBCSupervisor:
         self.interlude_guard = bool(val)
         self.cfg.gameplay.interlude_guard = bool(val)
         log.info("幕间防误刷自由本门禁已切换为: %s", "开启" if val else "关闭")
+
+    def set_auto_build_restricted_team(self, val: bool) -> None:
+        self.auto_build_restricted_team = bool(val)
+        self.cfg.gameplay.auto_build_restricted_team = bool(val)
+        log.info("编制限制自动肖像建队开关已切换为: %s", "开启" if val else "关闭")
 
     def trigger_manual_takeover(self) -> None:
         if self.in_takeover:
@@ -948,12 +990,19 @@ class BBCSupervisor:
             self.in_takeover = True
             self._abort_takeover.clear()
             self._manual_trigger.clear()
+        aborted_on_stop = False
         try:
             self.takeover_count += 1
             log.info("================ ⚡ 触发第 %d 次 AI 接管 (%s) ================", self.takeover_count, reason)
             self.status_text = f"AI接管中: {reason}"
 
             if need_stop_bbc and main_hwnd:
+                # Dismiss any modal BBC popup (e.g. '队伍配置错误！') with OK first so the main window
+                # is not modal-locked when we press BBChannel's Stop button.
+                for pre_dlg in self.ctrl.find_bbc_dialogs(bbc_pid):
+                    log.info("停止 BBC 前先点『OK/确定』关闭弹窗 %r...", pre_dlg.title)
+                    self.ctrl.dismiss_dialog(pre_dlg, preference="ok")
+                    time.sleep(0.4)
                 running_state = self.ctrl.is_bbc_running(main_hwnd)
                 if running_state is False:
                     log.info("检测到 BBChannel 当前已处于『停止』状态，无需再点停止按钮。")
@@ -962,21 +1011,34 @@ class BBCSupervisor:
                     stopped = self.ctrl.click_bbc_start_button(
                         main_hwnd, bbc_pid=bbc_pid, want_running=False
                     )
+                    if not stopped:
+                        # Re-check if BBC already popped its own '脚本停止！' confirmation dialog;
+                        # dismissing it unblocks the button so we don't wrongly abort as '按钮不可点'!
+                        for post_dlg in self.ctrl.find_bbc_dialogs(bbc_pid):
+                            if any(k in (post_dlg.title + post_dlg.body) for k in ("脚本停止", "任务结束", "用户退出")):
+                                log.info("检测到停止确认弹窗 %r -> 自动点『OK/确定』后复核 BBC 状态", post_dlg.title)
+                                self.ctrl.dismiss_dialog(post_dlg, preference="ok")
+                                time.sleep(0.45)
+                        if self.ctrl.is_bbc_running(main_hwnd) is False:
+                            stopped = True
                     if not stopped and self.ctrl.is_bbc_running(main_hwnd) is True:
                         why_now = getattr(self.ctrl, "_last_click_deferred", None) or "按钮不可点"
                         # Happens on the lock screen, while the user is typing, or over a
                         # fullscreen game: the button cannot be pressed without disturbing them.
                         # Taking over anyway would make BBC and the AI fight over the emulator.
+                        # Keep _peek_scene_since intact (aborted_on_stop=True) so we retry in ~1.5s
+                        # as soon as the cursor pauses instead of waiting another 17s!
+                        aborted_on_stop = True
                         log.warning(
                             "⚠️ 停不下 BBChannel（%s）。为避免和 BBC 抢控制权，"
-                            "本次接管放弃，条件合适后会自动重试。", why_now
+                            "本次接管暂缓，约 1.5s 后（鼠标停稳时）自动重试。", why_now
                         )
                         self.status_text = f"待接管BBC({why_now})"
                         return
-                    time.sleep(1.5)
+                    time.sleep(1.0)
                     for dlg in self.ctrl.find_bbc_dialogs(bbc_pid):
                         self.ctrl.dismiss_dialog(dlg, preference="ok")
-                    time.sleep(0.5)
+                    time.sleep(0.4)
 
             dev = self._ensure_device()
             runner = InterludeRunner(
@@ -995,6 +1057,12 @@ class BBCSupervisor:
             log.info("单场 AI 接管结束: outcome=%s", outcome)
 
             if outcome == "handed_back" and self.enabled and not self._stop_all.is_set():
+                if not need_stop_bbc and handback_on_next_assist:
+                    # We left BBC running while jumping FGO to ASSIST_SELECT; watch closely for ~5s
+                    # in case BBC's internal script loop is out of sync with ASSIST_SELECT!
+                    self._post_handback_assist_at = time.time()
+                else:
+                    self._post_handback_assist_at = 0.0
                 self._resume_bbc_native()
             elif outcome == "high_diff_paused":
                 self.status_text = "高难多次失败已暂停(看攻略)"
@@ -1005,8 +1073,12 @@ class BBCSupervisor:
             self._reset_device()
             self.status_text = "接管异常(已重置连接)"
         finally:
-            self._peek_scene_since = None
-            self._peek_last_frame = None
+            if not aborted_on_stop:
+                self._peek_scene_since = None
+                self._peek_last_frame = None
+            else:
+                # Retry on the next poll cycle (~1.5s) instead of resetting the stuck timer!
+                self._last_peek_time = time.time()
             self._manual_trigger.clear()
             with self._lock:
                 self.in_takeover = False
@@ -1192,6 +1264,20 @@ class BBCSupervisor:
             return "support_missing:提前检测到『该支援角色不存在』"
         if scene == Scene.FORMATION_RESTRICTED:
             return "提前检测到编制限制"
+        if scene == Scene.TEAM_CONFIRM and self.auto_build_restricted_team:
+            slots = analyze_team_slots(scr)
+            if any(s == "restricted_empty" for s in slots) or any(s == "empty" for s in slots[:3]):
+                return "提前检测到编队限制空位(需重新组队)"
+        # Locked-NPC support screens lack '列表更新' (listupdatebtn.png), causing BBChannel to stall.
+        # Re-verify after a short 0.35s pause so a mid-fade normal support screen never false-triggers.
+        if scene == Scene.ASSIST_SELECT and self.vision.is_locked_npc_assist(scr):
+            time.sleep(0.35)
+            try:
+                scr_re = dev.snapshot()
+                if self.vision.is_locked_npc_assist(scr_re):
+                    return "提前检测到锁NPC助战界面(无列表更新按钮)"
+            except Exception:
+                pass
 
         # Interlude anti-Free-Quest guard: active continuously while BBChannel runs!
         if self.interlude_guard:
@@ -1200,14 +1286,23 @@ class BBCSupervisor:
             if scene == Scene.INTERLUDE_GOTO_STAGE:
                 return "interlude_guard:检测到幕间总列表(前往故事的舞台)"
             if scene == Scene.INTERLUDE_MENU:
-                # Chapter stage map with top-left '前往幕间物语' -> color-check brown Interlude vs green Free Quest (0 Token)!
+                # Chapter stage map with top-left '前往幕间物语' -> color-check brown Interlude vs green Free Quest / red Rank Up (0 Token)!
                 if self.vision.match(scr, self.vision.ipath("gotoInterlude.png"), roi=(0, 80, 360, 320), threshold=0.75).found:
                     top_kind = classify_stage_top_quest(scr)
                     if top_kind == "free_quest":
                         return "interlude_guard:章节舞台仅剩绿色『自由关卡』，立刻退回幕间总列表"
+                    if top_kind == "rankup":
+                        return "interlude_guard:章节舞台顶部是红色『强化任务/非幕间』，立刻退回幕间总列表"
                     if top_kind == "interlude":
                         return "interlude_guard:章节舞台检测到棕色『幕间物语』，0-Token 安全点入并交还"
                     return "interlude_guard:检测到章节舞台防误点自由关卡"
+                # Chaldea Gate hub ('迦勒底之门'): stop BBC before it clicks '强化任务' ('消耗AP0!') and enter brown '幕间物语'!
+                if self.vision.find_chaldea_gate_interlude_button(scr) is not None:
+                    return "interlude_guard:检测到『迦勒底之门』，暂停BBC防误入强化任务并直进棕色『幕间物语』"
+                # Accidentally entered '强化任务' or '每日任务' red quest list -> stop BBC immediately & exit!
+                non_inter = self.vision.detect_non_interlude_quest_list(scr)
+                if non_inter is not None:
+                    return f"interlude_guard:检测到误入『强化任务/每日任务』列表({non_inter})，立刻停BBC并退出"
                 # Interlude master list ('幕间物语'): strictly pick Slot 0 at 0 Token before BBC's whole-screen AP.png jumps to Slot 1!
                 if self.vision.find_topmost_interlude_entry(scr) is not None:
                     return "interlude_guard:检测到幕间总列表，0-Token 严格按顺序点选第1个幕间并交还"
@@ -1229,7 +1324,14 @@ class BBCSupervisor:
                 return None
             diff = frame_diff_score(self._peek_last_frame, scr) if self._peek_last_frame is not None else 99.0
             self._peek_last_frame = scr
-            limit_s = min(self.preempt_stuck_s, 8.0) if scene == Scene.INTERLUDE_MENU else self.preempt_stuck_s
+            if scene == Scene.INTERLUDE_MENU:
+                limit_s = min(self.preempt_stuck_s, 8.0)
+            elif scene == Scene.ASSIST_SELECT and (now - self._post_handback_assist_at) <= 30.0:
+                # Right after a no-stop Interlude-guard handback onto ASSIST_SELECT, rescue quickly (~5s)
+                # if BBChannel's internal loop was out of sync with ASSIST_SELECT!
+                limit_s = min(self.preempt_stuck_s, 5.0)
+            else:
+                limit_s = self.preempt_stuck_s
             if diff < 3.5 and (now - self._peek_scene_since) >= limit_s:
                 if scene == Scene.INTERLUDE_MENU and self.interlude_guard:
                     return f"interlude_guard:幕间列表静止({int(now - self._peek_scene_since)}s)"
@@ -1239,6 +1341,8 @@ class BBCSupervisor:
         else:
             self._peek_scene_since = None
             self._peek_last_frame = None
+            if scene in (Scene.BATTLE_MAIN, Scene.BATTLE_CARDS, Scene.STORY_SKIP, Scene.LOADING):
+                self._post_handback_assist_at = 0.0
         return None
 
     def monitor_loop(self) -> None:
@@ -1339,10 +1443,39 @@ class BBCSupervisor:
         for dlg in dialogs:
             action, btn_pref = classify_bbc_dialog(dlg.title, dlg.body)
             if action == "continue":
-                # BBC asked "队伍和游戏中不符，是否继续？" — answering 确定 keeps the native
-                # farm alive. Answering 取消 (the old behaviour) deadlocks: AI skips the team
-                # check, BBC re-checks it on the next hand-back, and the loop never ends.
+                # Before blindly letting BBC continue on '队伍配置错误！', check if FGO is actually
+                # blocked by a '编制限制' popup or restricted/empty frontline slots!
+                # If so: click OK on the BBC popup, STOP BBChannel, and let AI close the FGO popup & build the team.
+                fgo_blocked_reason: Optional[str] = None
+                try:
+                    scr_chk = self._ensure_device().snapshot()
+                    sc_chk, _ = self.vision.detect_scene(scr_chk)
+                    if sc_chk == Scene.FORMATION_RESTRICTED:
+                        fgo_blocked_reason = "队伍配置错误+编制限制弹窗"
+                    elif sc_chk == Scene.TEAM_CONFIRM and self.auto_build_restricted_team:
+                        slots_chk = analyze_team_slots(scr_chk)
+                        if (
+                            any(s == "restricted_empty" for s in slots_chk)
+                            or any(s == "empty" for s in slots_chk[:3])
+                            or any(s == "locked" for s in slots_chk[:3])
+                        ):
+                            fgo_blocked_reason = "队伍配置错误+编队限制/人数限制"
+                except Exception:
+                    pass
+
                 self.ctrl.dismiss_dialog(dlg, preference=btn_pref)
+                if fgo_blocked_reason:
+                    log.warning(
+                        "🚨 捕获『%s』且 FGO 正处于『%s』-> 已点『OK/确定』关闭 BBC 弹窗，立即停止 BBChannel 并接管关闭游戏弹窗/自动组队！",
+                        dlg.title, fgo_blocked_reason,
+                    )
+                    time.sleep(0.45)
+                    self._run_takeover_and_resume(
+                        bbc_pid, main_hwnd, reason=fgo_blocked_reason, need_stop_bbc=True
+                    )
+                    return
+
+                # Normal team mismatch (no FGO formation restriction popup) — answering OK keeps native farm alive.
                 now_c = time.time()
                 if now_c - getattr(self, "_last_team_mismatch_log_at", 0.0) > 60.0:
                     self._last_team_mismatch_log_at = now_c
@@ -1495,6 +1628,22 @@ class FloatingAIOverlay:
         )
         self.guard_btn.pack(side="left", padx=(4, 0))
 
+        self.auto_team_btn = tk.Button(
+            top_row,
+            text="自建队: 开",
+            font=("Microsoft YaHei UI", 8, "bold"),
+            fg="#FFFFFF",
+            bg="#7D3C98",
+            activebackground="#633974",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            padx=5,
+            pady=2,
+            cursor="hand2",
+            command=self._on_toggle_auto_team,
+        )
+        self.auto_team_btn.pack(side="left", padx=(4, 0))
+
         close_btn = tk.Button(
             top_row,
             text="×",
@@ -1548,6 +1697,9 @@ class FloatingAIOverlay:
     def _on_toggle_guard(self) -> None:
         self.sup.set_interlude_guard(not self.sup.interlude_guard)
 
+    def _on_toggle_auto_team(self) -> None:
+        self.sup.set_auto_build_restricted_team(not self.sup.auto_build_restricted_team)
+
     def _on_close(self) -> None:
         self.sup.shutdown()
         self.root.destroy()
@@ -1569,6 +1721,11 @@ class FloatingAIOverlay:
             self.guard_btn.configure(text="防自由本: 开", bg="#2E86C1")
         else:
             self.guard_btn.configure(text="防自由本: 关", bg="#5C6370")
+
+        if self.sup.auto_build_restricted_team:
+            self.auto_team_btn.configure(text="自建队: 开", bg="#7D3C98")
+        else:
+            self.auto_team_btn.configure(text="自建队: 关", bg="#5C6370")
 
         tr = self.sup.ai.tracker
         sym = currency_symbol(tr.currency)

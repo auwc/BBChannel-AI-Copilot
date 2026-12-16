@@ -82,7 +82,7 @@ PER100_RECT: List[Tuple[int, int, int, int]] = [
 ]
 
 # Common UI Click Targets (1920x1080)
-BTN_ATTACK = (1650, 940, 1850, 1040)
+BTN_ATTACK = (1625, 815, 1790, 965)  # Dead center of circular blue '攻击' button (~1707, 890)
 BTN_BACK = (1700, 980, 1880, 1060)
 BTN_ASSIST_FIRST = (500, 320, 1300, 440)
 BTN_START_BATTLE = (1630, 940, 1880, 1055)
@@ -97,6 +97,36 @@ BTN_APPLE_CLOSE = (860, 890, 1060, 965)
 BTN_RECONNECT = (1150, 805, 1380, 885)
 BTN_MODAL_EXIT = (800, 812, 1120, 878)  # Centered white [退出] button on FGO error modal (e.g. 该支援角色不存在)
 BTN_SKIP_ANIM = (960, 420)  # Safe center-ish area to tap during result/animations
+
+# Formation restriction popups, team slots, and Servant Selection grid (1920x1080)
+BTN_FORMATION_CLOSE = (800, 875, 1120, 935)  # Single [关闭] pill on '编制限制' popup
+BTN_FORMATION_CONFIRM = (1090, 875, 1410, 935)  # Right [确定] pill on '先发成员不足' popup
+BTN_FORMATION_CANCEL = (510, 875, 830, 935)  # Left [取消] pill on '先发成员不足' popup
+BTN_SOURCE_OWN = (460, 685, 910, 755)  # Left [从持有从者中编队] pill on '选择编队来源' popup
+BTN_SOURCE_SUPPORT = (1015, 685, 1465, 755)  # Right [从助战中编队] pill on '选择编队来源' popup
+BTN_SERVANT_SELECT_CLOSE = (45, 25, 240, 105)  # Top-left [关闭] button on '从者选择'
+BTN_TEAM_DECIDE = (1630, 940, 1880, 1055)  # Bottom-right [决定] button on '队伍编制'
+
+TEAM_SLOT_RECTS: List[Tuple[int, int, int, int]] = [
+    (60, 220, 330, 820),
+    (365, 220, 635, 820),
+    (670, 220, 940, 820),
+    (990, 220, 1260, 820),
+    (1295, 220, 1565, 820),
+    (1600, 220, 1870, 820),
+]
+TEAM_SLOT_CLICK_POS: List[Tuple[int, int]] = [
+    ((r[0] + r[2]) // 2, 520) for r in TEAM_SLOT_RECTS
+]
+
+SERVANT_GRID_COLS = 8
+SERVANT_GRID_ROWS = 3
+SERVANT_GRID_X0 = 138
+SERVANT_GRID_Y0 = 285
+SERVANT_GRID_DX = 209
+SERVANT_GRID_DY = 226
+SERVANT_GRID_W = 192
+SERVANT_GRID_H = 192
 
 
 class Scene(str, Enum):
@@ -151,6 +181,16 @@ class BattleState:
             "np_percent_slots_1_to_3": self.np_values,
             "ready_skills_1_to_9": [i + 1 for i, ok in enumerate(self.skills_ready) if ok],
         }
+
+
+@dataclass
+class ServantGridCell:
+    row: int
+    col: int
+    center: Tuple[int, int]
+    rect: Tuple[int, int, int, int]
+    selectable: bool
+    crop_138: np.ndarray
 
 
 def imread_unicode(path: Path, flags: int = cv2.IMREAD_COLOR) -> Optional[np.ndarray]:
@@ -219,13 +259,15 @@ def detect_loading_error_modal(screen: np.ndarray) -> bool:
 def classify_stage_top_quest(screen: np.ndarray) -> str:
     """Classify the topmost right-hand quest banner on a chapter stage screen by color (0 Token).
 
-    In FGO, Interlude ('幕间物语') quest banners have a warm brown/bronze header and are always
-    sorted above normal Free Quests ('自由关卡'), which have an emerald green header.
-    Validated 10/10 (0.90~1.00 vs 0.00) on real chapter stage screenshots including fade-ins.
+    In FGO:
+      - Interlude ('幕间物语') quest banners have a warm brown/bronze header.
+      - Free Quest ('自由关卡') banners have an emerald green header.
+      - Rank Up Quest ('强化任务') / Main Quest banners have a crimson/dark-red header.
 
     Returns:
       - "interlude": warm brown Interlude banner at slot 0 (safe to enter!)
       - "free_quest": green Free Quest banner at slot 0 (NO Interlude left -> click '前往幕间物语'!)
+      - "rankup": dark-red Rank Up / non-Interlude banner at slot 0 (DO NOT enter -> click '前往幕间物语'!)
       - "unknown": other banner color or no card present (fall back to AI VLM)
     """
     if screen is None or screen.ndim != 3:
@@ -245,16 +287,54 @@ def classify_stage_top_quest(screen: np.ndarray) -> str:
     g_ch = hdr[:, :, 1].astype(np.int16)
     r_ch = hdr[:, :, 2].astype(np.int16)
 
-    brown_mask = (h >= 6) & (h <= 28) & (s >= 22) & (v >= 65) & ((r_ch - b_ch) >= 16)
+    brown_mask = (h >= 8) & (h <= 28) & (s >= 25) & (v >= 65) & ((r_ch - b_ch) >= 16) & ((g_ch - b_ch) >= 10)
     green_mask = (h >= 42) & (h <= 92) & (s >= 22) & (v >= 45) & ((g_ch - r_ch) >= 10)
+    red_mask = ((h <= 7) | (h >= 165)) & (s >= 45) & (v >= 45) & ((r_ch - g_ch) >= 35) & ((r_ch - b_ch) >= 35)
     brown_ratio = float(np.mean(brown_mask))
     green_ratio = float(np.mean(green_mask))
+    red_ratio = float(np.mean(red_mask))
 
     if green_ratio >= 0.45 and brown_ratio < 0.25:
         return "free_quest"
-    if brown_ratio >= 0.50 and green_ratio < 0.15:
+    if red_ratio >= 0.40 and brown_ratio < 0.25:
+        return "rankup"
+    if brown_ratio >= 0.48 and green_ratio < 0.15 and red_ratio < 0.20:
         return "interlude"
     return "unknown"
+
+
+def _scan_right_banner_bands(screen: np.ndarray) -> List[Tuple[int, int, str]]:
+    """Scan right-hand banner strip (x=1150..1620, y=150..920) for contiguous brown/green/red bands."""
+    img = _ensure_1080p(screen)
+    strip = img[:, 1150:1620]
+    hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+    h, s, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    b_ch = strip[:, :, 0].astype(np.int16)
+    g_ch = strip[:, :, 1].astype(np.int16)
+    r_ch = strip[:, :, 2].astype(np.int16)
+
+    masks = {
+        "brown": (h >= 8) & (h <= 28) & (s >= 25) & (val >= 65) & ((r_ch - b_ch) >= 16) & ((g_ch - b_ch) >= 10),
+        "green": (h >= 42) & (h <= 92) & (s >= 22) & (val >= 45) & ((g_ch - r_ch) >= 10),
+        "red": ((h <= 7) | (h >= 165)) & (s >= 45) & (val >= 45) & ((r_ch - g_ch) >= 35) & ((r_ch - b_ch) >= 35),
+    }
+    bands: List[Tuple[int, int, str]] = []
+    for color, mask in masks.items():
+        row_ratio = np.mean(mask, axis=1)
+        run_start: Optional[int] = None
+        for y in range(150, 920):
+            if row_ratio[y] >= 0.42:
+                if run_start is None:
+                    run_start = y
+            else:
+                if run_start is not None:
+                    if y - run_start >= 45:
+                        bands.append((run_start, y, color))
+                    run_start = None
+        if run_start is not None and 920 - run_start >= 45:
+            bands.append((run_start, 920, color))
+    bands.sort(key=lambda x: x[0])
+    return bands
 
 
 def frame_diff_score(prev_screen: np.ndarray, curr_screen: np.ndarray) -> float:
@@ -265,6 +345,179 @@ def frame_diff_score(prev_screen: np.ndarray, curr_screen: np.ndarray) -> float:
     a = cv2.cvtColor(cv2.resize(prev_screen, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
     b = cv2.cvtColor(cv2.resize(curr_screen, (160, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
     return float(np.mean(np.abs(a.astype(np.float32) - b.astype(np.float32))))
+
+
+def _ensure_1080p(screen: np.ndarray) -> np.ndarray:
+    if screen.shape[0] != 1080 or screen.shape[1] != 1920:
+        return cv2.resize(screen, (1920, 1080), interpolation=cv2.INTER_AREA)
+    return screen
+
+
+def detect_formation_popup(screen: np.ndarray, vision: Optional["VisionEngine"] = None) -> str:
+    """Detect FGO formation-restriction popups on 1920x1080 screenshots (0 Token).
+
+    Distinguishes:
+      - "restriction_notice": Single-button blue modal with yellow title ('编制限制') and centered white [关闭].
+      - "source_select": '选择编队来源' modal with two upper white buttons ([从持有从者中编队] / [从助战中编队]).
+      - "insufficient_frontline": Two-button modal ('先发成员不足，是否前去完成队伍编制？') over team screen.
+      - "none": Not a formation popup.
+    """
+    if screen is None or screen.ndim != 3:
+        return "none"
+    img = _ensure_1080p(screen)
+
+    # Translucent blue modal body at upper-left & upper-right sides
+    pl = img[220:340, 320:620]
+    pr = img[220:340, 1300:1600]
+    blue_l = float(np.mean(pl[:, :, 0]) - np.mean(pl[:, :, 2]))
+    blue_r = float(np.mean(pr[:, :, 0]) - np.mean(pr[:, :, 2]))
+    if blue_l < 50.0 or blue_r < 50.0:
+        return "none"
+
+    # Exclude loading-screen error modals (pitch-black bottom-left margin -> Scene.SUPPORT_MISSING)
+    side_gray = cv2.cvtColor(img[780:950, 20:220], cv2.COLOR_BGR2GRAY)
+    if float(np.mean(side_gray < 25)) >= 0.70:
+        return "none"
+
+    # Golden-yellow modal title ('编制限制' / '选择编队来源')
+    tp = cv2.cvtColor(img[115:195, 800:1120], cv2.COLOR_BGR2HSV)
+    yel = float(np.mean((tp[:, :, 0] >= 15) & (tp[:, :, 0] <= 38) & (tp[:, :, 1] >= 110) & (tp[:, :, 2] >= 150)))
+
+    # Button whiteness checks
+    b1_w = float(np.mean(cv2.cvtColor(img[868:942, 790:1130], cv2.COLOR_BGR2GRAY) > 185))
+    b1_t = float(np.mean(cv2.cvtColor(img[874:936, 900:1020], cv2.COLOR_BGR2GRAY) < 85))
+    bl_w = float(np.mean(cv2.cvtColor(img[868:942, 500:840], cv2.COLOR_BGR2GRAY) > 185))
+    br_w = float(np.mean(cv2.cvtColor(img[868:942, 1080:1420], cv2.COLOR_BGR2GRAY) > 185))
+    sl_w = float(np.mean(cv2.cvtColor(img[680:760, 445:925], cv2.COLOR_BGR2GRAY) > 185))
+    sr_w = float(np.mean(cv2.cvtColor(img[680:760, 1000:1480], cv2.COLOR_BGR2GRAY) > 185))
+
+    # 1. '选择编队来源': yellow title + at least one of the two upper source pills (right/left) bright
+    #    (left button can be dimmed when the player does not own the restricted servant)
+    if yel >= 0.08 and (sl_w >= 0.50 or sr_w >= 0.50) and max(sl_w, sr_w) >= 0.55 and b1_w < 0.55:
+        cancel_mid = float(np.mean(cv2.cvtColor(img[810:885, 790:1130], cv2.COLOR_BGR2GRAY) > 180))
+        if cancel_mid >= 0.45:
+            return "source_select"
+
+    # 2. '编制限制' (yellow title) OR single-button '先发成员不足' (white title over team screen) with single [关闭] pill
+    if b1_w >= 0.55 and b1_t >= 0.08 and bl_w < 0.45 and br_w < 0.45:
+        if yel >= 0.07:
+            return "restriction_notice"
+        if vision is not None:
+            m_dec = vision.match(img, vision.bpath("decide.png"), roi=(1560, 890, 1915, 1075), threshold=0.62)
+            m_st = vision.match(img, vision.bpath("start_task.png"), roi=(1560, 890, 1915, 1075), threshold=0.58)
+            m_sb = vision.match(img, vision.bpath("start_battle.png"), roi=(1560, 890, 1915, 1075), threshold=0.58)
+            if m_dec.found or m_st.found or m_sb.found:
+                return "restriction_notice"
+
+    # 3. '先发成员不足': two white bottom pills [取消]/[确定] over a team-confirm/team-edit screen
+    if bl_w >= 0.55 and br_w >= 0.55 and b1_w < 0.50:
+        if vision is not None:
+            m_dec = vision.match(img, vision.bpath("decide.png"), roi=(1560, 890, 1915, 1075), threshold=0.62)
+            m_st = vision.match(img, vision.bpath("start_task.png"), roi=(1560, 890, 1915, 1075), threshold=0.58)
+            m_sb = vision.match(img, vision.bpath("start_battle.png"), roi=(1560, 890, 1915, 1075), threshold=0.58)
+            if m_dec.found or m_st.found or m_sb.found:
+                return "insufficient_frontline"
+
+    return "none"
+
+
+def source_select_support_enabled(screen: np.ndarray) -> bool:
+    """Return True if the right button ('从助战中编队') on '选择编队来源' is bright/clickable."""
+    if screen is None or screen.ndim != 3:
+        return False
+    img = _ensure_1080p(screen)
+    sr_w = float(np.mean(cv2.cvtColor(img[680:760, 1000:1480], cv2.COLOR_BGR2GRAY) > 175))
+    return sr_w >= 0.45
+
+
+def source_select_own_enabled(screen: np.ndarray) -> bool:
+    """Return True if the left button ('从持有从者中编队') on '选择编队来源' is bright/clickable."""
+    if screen is None or screen.ndim != 3:
+        return False
+    img = _ensure_1080p(screen)
+    sl_w = float(np.mean(cv2.cvtColor(img[680:760, 445:925], cv2.COLOR_BGR2GRAY) > 175))
+    return sl_w >= 0.45
+
+
+def analyze_team_slots(screen: np.ndarray) -> List[str]:
+    """Classify each of the 6 team slots on '队伍确认' / '队伍编制' (0 Token).
+
+    Returns a 6-element list with values:
+      - "locked": Chained/unusable slot (e.g. '限定1骑出击' solo quest)
+      - "restricted_empty": Empty slot requiring a restricted servant ('编队限制 ... 请从持有从者或者助战中选择编队。')
+      - "empty": Normal empty slot ('选择')
+      - "filled": Slot already containing a servant
+    """
+    if screen is None or screen.ndim != 3:
+        return ["filled"] * 6
+    img = _ensure_1080p(screen)
+    states: List[str] = []
+    for x1, _y1, x2, _y2 in TEAM_SLOT_RECTS:
+        up = img[235:395, x1 + 25:x2 - 25]
+        up_hsv = cv2.cvtColor(up, cv2.COLOR_BGR2HSV)
+        up_s = float(np.mean(up_hsv[:, :, 1]))
+        up_v = float(np.mean(up_hsv[:, :, 2]))
+        up_vstd = float(np.std(up_hsv[:, :, 2]))
+        dark_ratio = float(np.mean(up_hsv[:, :, 2] < 45))
+
+        if dark_ratio >= 0.70 and up_v < 45.0:
+            states.append("locked")
+            continue
+
+        if up_s < 18.0 and up_vstd < 22.0:
+            mid = cv2.cvtColor(img[415:640, x1 + 10:x2 - 10], cv2.COLOR_BGR2HSV)
+            yel = float(np.mean((mid[:, :, 0] >= 18) & (mid[:, :, 0] <= 38) & (mid[:, :, 1] >= 120) & (mid[:, :, 2] >= 150)))
+            if up_v < 120.0 and yel >= 0.060:
+                states.append("restricted_empty")
+            else:
+                states.append("empty")
+        else:
+            states.append("filled")
+    return states
+
+
+def extract_popup_servant_portrait(screen: np.ndarray) -> Optional[np.ndarray]:
+    """Crop the servant portrait card box from the center of a '编制限制' popup (resized to 144x166)."""
+    if screen is None or screen.ndim != 3:
+        return None
+    img = _ensure_1080p(screen)
+    patch = img[570:800, 860:1060]
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    # Verify an actual portrait card exists (higher brightness/contrast than bare translucent blue modal)
+    if float(np.std(hsv[:, :, 2])) < 30.0:
+        return None
+    return cv2.resize(patch, (144, 166), interpolation=cv2.INTER_AREA)
+
+
+def inspect_servant_grid(screen: np.ndarray) -> List[ServantGridCell]:
+    """Slice the 8x3 visible servant cards on '从者选择' and classify each as selectable vs dimmed."""
+    if screen is None or screen.ndim != 3:
+        return []
+    img = _ensure_1080p(screen)
+    cells: List[ServantGridCell] = []
+    for r in range(SERVANT_GRID_ROWS):
+        for c in range(SERVANT_GRID_COLS):
+            x1 = SERVANT_GRID_X0 + c * SERVANT_GRID_DX
+            y1 = SERVANT_GRID_Y0 + r * SERVANT_GRID_DY
+            x2 = x1 + SERVANT_GRID_W
+            y2 = y1 + SERVANT_GRID_H
+            cell = img[y1:y2, x1:x2]
+            bar_v = float(np.mean(cv2.cvtColor(cell[170:190, 25:165], cv2.COLOR_BGR2HSV)[:, :, 2]))
+            top_hi = float(np.mean(cv2.cvtColor(cell[6:28, 55:175], cv2.COLOR_BGR2HSV)[:, :, 2] > 165))
+            face_hi = float(np.mean(cv2.cvtColor(cell[25:160, 25:165], cv2.COLOR_BGR2HSV)[:, :, 2] > 165))
+            selectable = (face_hi >= 0.10) or (bar_v >= 135.0 and top_hi >= 0.28)
+            crop_138 = cv2.resize(cell, (138, 138), interpolation=cv2.INTER_AREA)
+            cells.append(
+                ServantGridCell(
+                    row=r,
+                    col=c,
+                    center=(x1 + SERVANT_GRID_W // 2, y1 + SERVANT_GRID_H // 2),
+                    rect=(x1, y1, x2, y2),
+                    selectable=selectable,
+                    crop_138=crop_138,
+                )
+            )
+    return cells
 
 
 class VisionEngine:
@@ -388,7 +641,24 @@ class VisionEngine:
             (Scene.INTERLUDE_MENU, self.ipath("gotoInterlude.png"), (0, 80, 360, 320), 0.75),
             (Scene.INTERLUDE_MENU, self.bpath("menu.png"), (1500, 860, 1915, 1075), 0.75),
         ]
+        checked_formation_popup = False
         for scene, path, roi, thr in checks:
+            if scene == Scene.TEAM_CONFIRM and not checked_formation_popup:
+                checked_formation_popup = True
+                # Catch '编制限制' / '选择编队来源' / '先发成员不足' translucent popups BEFORE TEAM_CONFIRM!
+                popup_kind = detect_formation_popup(screen, self)
+                if popup_kind != "none":
+                    btn_rect = (
+                        BTN_SOURCE_SUPPORT
+                        if popup_kind == "source_select"
+                        else (BTN_FORMATION_CONFIRM if popup_kind == "insufficient_frontline" else BTN_FORMATION_CLOSE)
+                    )
+                    return Scene.FORMATION_RESTRICTED, MatchResult(
+                        found=True,
+                        score=0.98,
+                        center=((btn_rect[0] + btn_rect[2]) // 2, (btn_rect[1] + btn_rect[3]) // 2),
+                        rect=btn_rect,
+                    )
             m = self.match(screen, path, roi=roi, threshold=thr)
             if m.found:
                 return scene, m
@@ -412,6 +682,122 @@ class VisionEngine:
             return Scene.LOADING, MatchResult(True, 1.0)
         return Scene.UNKNOWN, MatchResult(False, 0.0)
 
+    def is_servant_select_screen(self, screen: np.ndarray) -> bool:
+        """Return True when FGO is displaying the '从者选择' grid (not team edit, not filter modal)."""
+        if screen is None or screen.ndim != 3:
+            return False
+        img = _ensure_1080p(screen)
+        if not self.match(img, self.bpath("czxzClose.png"), roi=(0, 0, 360, 150), threshold=0.86).found:
+            return False
+        if self.match(img, self.bpath("decide.png"), roi=(1560, 890, 1915, 1075), threshold=0.62).found:
+            return False
+        if self.match(img, self.bpath("start_task.png"), roi=(1560, 890, 1915, 1075), threshold=0.60).found:
+            return False
+        if self.match(img, self.bpath("start_battle.png"), roi=(1560, 890, 1915, 1075), threshold=0.60).found:
+            return False
+        # Exclude the '筛选设定' modal (which dims the background and covers the upper-center with a blue panel)
+        pl = img[220:340, 320:620]
+        pr = img[220:340, 1300:1600]
+        if (float(np.mean(pl[:, :, 0]) - np.mean(pl[:, :, 2])) >= 50.0
+                and float(np.mean(pr[:, :, 0]) - np.mean(pr[:, :, 2])) >= 50.0):
+            return False
+        return True
+
+    def is_team_edit_screen(self, screen: np.ndarray) -> bool:
+        """Return True when on '队伍编制' (bottom-right button is '决定' instead of '开始任务')."""
+        if screen is None or screen.ndim != 3:
+            return False
+        img = _ensure_1080p(screen)
+        return self.match(img, self.bpath("decide.png"), roi=(1560, 890, 1915, 1075), threshold=0.65).found
+
+    def is_locked_npc_assist(self, screen: np.ndarray) -> bool:
+        """Return True when on a locked-NPC / single-guest support screen (0 Token).
+
+        Normal FGO support lists display the '列表更新' button (`listupdatebtn.png`), whereas
+        locked story/Interlude NPC support screens render the support entry (`assist_exists.png`)
+        WITHOUT a '列表更新' button (causing BBChannel's support finder to wait indefinitely).
+        """
+        if screen is None or screen.ndim != 3:
+            return False
+        img = _ensure_1080p(screen)
+        has_entry = self.match(img, self.bpath("assist_exists.png"), roi=(1180, 200, 1450, 1075), threshold=0.75).found
+        if not has_entry:
+            return False
+        has_update_btn = self.match(img, self.bpath("listupdatebtn.png"), roi=(1200, 120, 1520, 290), threshold=0.62).found
+        if has_update_btn:
+            return False
+        has_no_assist = self.match(img, self.bpath("no_assist.png"), roi=(500, 560, 1400, 760), threshold=0.70).found
+        return not has_no_assist
+
+    def find_chaldea_gate_interlude_button(self, screen: np.ndarray) -> Optional[Tuple[int, int]]:
+        """Detect FGO's '迦勒底之门' hub (Daily=green, Interlude=brown, RankUp=red) at 0 Token.
+
+        Returns the click center (x, y) of the brown '幕间物语' banner, or None if not on Chaldea Gate.
+        """
+        if screen is None or screen.ndim != 3:
+            return None
+        img = _ensure_1080p(screen)
+        if self.match(img, self.ipath("gotoInterlude.png"), roi=(0, 80, 360, 320), threshold=0.75).found:
+            return None
+        if not self.match(img, self.bpath("menu.png"), roi=(1500, 860, 1915, 1075), threshold=0.72).found:
+            return None
+
+        bands = _scan_right_banner_bands(img)
+        greens = [b for b in bands if b[2] == "green"]
+        browns = [b for b in bands if b[2] == "brown"]
+        reds = [b for b in bands if b[2] == "red"]
+        if not (greens and browns and reds):
+            return None
+        # Chaldea Gate displays Daily (green) above Interlude (brown) above Rank Up (red)
+        g_top = greens[0][0]
+        for b_y1, b_y2, _ in browns:
+            if b_y1 > g_top and any(r_y1 > b_y1 for r_y1, _, _ in reds):
+                return (1400, (b_y1 + b_y2) // 2)
+        return None
+
+    def detect_non_interlude_quest_list(self, screen: np.ndarray) -> Optional[str]:
+        """Detect when FGO accidentally entered a non-Interlude quest list (Rank Up Quest / Daily Quest) at 0 Token.
+
+        Both '强化任务' (Rank Up Quest) and '每日任务' (Daily Quest) show crimson-red quest cards
+        with AP.png inside them (and NO brown Interlude cards above them, and NO top-left '前往幕间物语').
+        Returns 'rankup_or_daily' or 'free_quest_list' if detected, else None.
+        """
+        if screen is None or screen.ndim != 3:
+            return None
+        img = _ensure_1080p(screen)
+        if self.match(img, self.ipath("gotoInterlude.png"), roi=(0, 80, 360, 320), threshold=0.75).found:
+            return None
+        if not self.match(img, self.bpath("menu.png"), roi=(1500, 860, 1915, 1075), threshold=0.72).found:
+            return None
+        # Exclude Chaldea Gate itself (handled separately by find_chaldea_gate_interlude_button)
+        if self.find_chaldea_gate_interlude_button(img) is not None:
+            return None
+
+        bands = _scan_right_banner_bands(img)
+        if not bands:
+            return None
+        # Check topmost banner that actually has an AP.png quest badge inside it (ignores Main Record / Terminal banners!)
+        for y1, y2, color in bands:
+            if y2 - y1 > 320:
+                # Ignore full-height background wash
+                continue
+            m_ap = self.match(
+                img,
+                self.bpath("AP.png"),
+                roi=(1110, y1 + 40, 1320, min(1025, y1 + 245)),
+                threshold=0.58,
+            )
+            if not m_ap.found:
+                continue
+            if color == "brown":
+                # Legitimate Interlude master list!
+                return None
+            if color == "red":
+                return "rankup_or_daily"
+            if color == "green":
+                return "free_quest_list"
+        return None
+
     def find_topmost_interlude_entry(self, screen: np.ndarray) -> Optional[Tuple[str, Tuple[int, int]]]:
         """Locate the topmost playable Interlude card on the '幕间物语' master list (0 Token).
 
@@ -421,15 +807,17 @@ class VisionEngine:
         Returns:
           - ("direct", (x, y)): topmost brown card with AP.png inside it
           - ("goto_stage", (x, y)): topmost brown card with gotoStage.png inside it
-          - None: not on the Interlude master list (e.g. Terminal, 主线记录, Chapter Stage, locked list)
+          - None: not on the Interlude master list (e.g. Terminal, 主线记录, Chaldea Gate, Rank Up list)
         """
         if screen is None or screen.ndim != 3:
             return None
-        if screen.shape[0] != 1080 or screen.shape[1] != 1920:
-            screen = cv2.resize(screen, (1920, 1080), interpolation=cv2.INTER_AREA)
+        screen = _ensure_1080p(screen)
 
         # Chapter stages (with top-left '前往幕间物语') are handled separately by classify_stage_top_quest
         if self.match(screen, self.ipath("gotoInterlude.png"), roi=(0, 80, 360, 320), threshold=0.75).found:
+            return None
+        # Chaldea Gate hub is handled separately by find_chaldea_gate_interlude_button
+        if self.find_chaldea_gate_interlude_button(screen) is not None:
             return None
 
         # Scan right-hand quest list for contiguous warm-brown Interlude header bands (height >= 45px)
@@ -437,8 +825,9 @@ class VisionEngine:
         hsv = cv2.cvtColor(hdr_strip, cv2.COLOR_BGR2HSV)
         h, s, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
         b_ch = hdr_strip[:, :, 0].astype(np.int16)
+        g_ch = hdr_strip[:, :, 1].astype(np.int16)
         r_ch = hdr_strip[:, :, 2].astype(np.int16)
-        brown_px = (h >= 6) & (h <= 28) & (s >= 22) & (val >= 65) & ((r_ch - b_ch) >= 16)
+        brown_px = (h >= 8) & (h <= 28) & (s >= 25) & (val >= 65) & ((r_ch - b_ch) >= 16) & ((g_ch - b_ch) >= 10)
         row_ratio = np.mean(brown_px, axis=1)
 
         bands: List[Tuple[int, int]] = []

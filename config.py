@@ -95,6 +95,13 @@ class GameplayConfig:
     high_diff_guide_on_fail: bool = True
     guide_wiki_url: str = "https://fgo.wiki/api.php"
     max_fail_retries: int = 2
+    # Auto-build team from scratch on '编制限制' (Formation Restriction) popups using servant portrait matching:
+    # places the required restricted servant first, then fills up to `fallback_team_count` (default 4) empty slots
+    # from custom images in `fallback_servants_dir` and/or servant names in `fallback_team_servants` (via assets/servantface).
+    auto_build_restricted_team: bool = True
+    fallback_team_count: int = 4
+    fallback_servants_dir: str = "fallback_servants"
+    fallback_team_servants: List[str] = field(default_factory=list)
     loop_interval: float = 0.30
 
 
@@ -182,6 +189,10 @@ def save_default_config(path: Path) -> None:
             "high_diff_guide_on_fail": cfg.gameplay.high_diff_guide_on_fail,
             "guide_wiki_url": cfg.gameplay.guide_wiki_url,
             "max_fail_retries": cfg.gameplay.max_fail_retries,
+            "auto_build_restricted_team": cfg.gameplay.auto_build_restricted_team,
+            "fallback_team_count": cfg.gameplay.fallback_team_count,
+            "fallback_servants_dir": cfg.gameplay.fallback_servants_dir,
+            "fallback_team_servants": cfg.gameplay.fallback_team_servants,
             "loop_interval": cfg.gameplay.loop_interval,
         },
         "ai": {

@@ -15,6 +15,7 @@ from ai_agent import FGOAIAgent
 from config import APP_DIR, AppConfig
 from device import BaseDevice
 from guide_lookup import MooncellGuideClient
+from team_builder import ScratchTeamBuilder
 from vision import (
     BTN_APPLE_CLOSE,
     BTN_APPLE_DECIDE,
@@ -27,6 +28,7 @@ from vision import (
     BTN_RECONNECT,
     BTN_RUN_AGAIN,
     BTN_RUN_AGAIN_CLOSE,
+    BTN_SERVANT_SELECT_CLOSE,
     BTN_SKIP_ANIM,
     BTN_SKIP_STORY,
     BTN_SKIP_YES,
@@ -45,6 +47,7 @@ from vision import (
     CardInfo,
     Scene,
     VisionEngine,
+    analyze_team_slots,
     classify_stage_top_quest,
     frame_diff_score,
 )
@@ -82,8 +85,7 @@ def load_bbc_script(cfg: AppConfig) -> Optional[Dict[str, Any]]:
     return None
 
 
-COLOR_FACTOR = {"B": 1.5, "A": 1.0, "Q": 0.8, "?": 0.9}
-PLACE_FACTOR = (1.0, 1.2, 1.4)
+COLOR_PRIORITY = {"Q": 0, "A": 1, "B": 2, "?": 3}
 
 
 def pick_best_command_cards(
@@ -91,10 +93,10 @@ def pick_best_command_cards(
     count: int,
     prefer_color: str = "AUTO",
 ) -> List[int]:
-    """Choose `count` command card indices (0..4) using FGO damage/chain heuristics.
+    """Choose `count` command card indices (0..4) in strict Green (Q) -> Blue (A) -> Red (B) order.
 
-    Works on ANY locked NPC servant because Brave Chains are detected via unsupervised
-    portrait similarity (`servant_cluster`) rather than hardcoded servant templates!
+    Within the same card color, prefers class advantage (weak > neutral > resist) and higher crit stars.
+    Unsealed cards are always preferred over sealed cards.
     """
     if count <= 0:
         return []
@@ -102,45 +104,17 @@ def pick_best_command_cards(
     if len(usable) < count:
         usable = list(cards)
     if len(usable) <= count:
-        return [c.index for c in usable]
+        ordered = sorted(
+            usable,
+            key=lambda c: (COLOR_PRIORITY.get(c.color, 3), -c.advantage, -c.crit_star, c.index),
+        )
+        return [c.index for c in ordered]
 
-    best_perm: Tuple[CardInfo, ...] = tuple(usable[:count])
-    best_score = -1e9
-
-    for perm in itertools.permutations(usable, count):
-        score = 0.0
-        first_color = perm[0].color
-        buster_first_bonus = 0.5 if first_color == "B" else 0.0
-
-        for pos, c in enumerate(perm):
-            adv_mul = 2.0 if c.advantage > 0 else (0.5 if c.advantage < 0 else 1.0)
-            c_fac = COLOR_FACTOR.get(c.color, 1.0)
-            p_fac = PLACE_FACTOR[pos] if pos < len(PLACE_FACTOR) else 1.0
-            card_score = (c_fac * p_fac + buster_first_bonus) * adv_mul
-            # Crit star expected value
-            card_score *= 1.0 + (c.crit_star / 100.0) * 0.85
-            if prefer_color in ("B", "A", "Q") and c.color == prefer_color:
-                card_score *= 1.25
-            score += card_score
-
-        if count == 3:
-            # Same-color chain bonus
-            if perm[0].color == perm[1].color == perm[2].color:
-                if perm[0].color == "B":
-                    score += 1.8
-                elif perm[0].color == "A":
-                    score += 1.2
-                elif perm[0].color == "Q":
-                    score += 0.9
-            # Brave chain bonus (all 3 from same servant cluster)
-            if perm[0].servant_cluster == perm[1].servant_cluster == perm[2].servant_cluster:
-                score += 2.2
-
-        if score > best_score:
-            best_score = score
-            best_perm = perm
-
-    return [c.index for c in best_perm]
+    ordered = sorted(
+        usable,
+        key=lambda c: (COLOR_PRIORITY.get(c.color, 3), -c.advantage, -c.crit_star, c.index),
+    )
+    return [c.index for c in ordered[:count]]
 
 
 class AdaptiveBattleEngine:
@@ -559,15 +533,22 @@ class AdaptiveBattleEngine:
         elif scene_pre != Scene.BATTLE_CARDS:
             return
 
-        # Wait for card selection screen AND let the 5 command cards finish flying in before reading!
+        # Wait for card selection screen AND let BOTH command cards and top NP cards finish sliding in!
+        # If a single ADB tap on Attack didn't register (still on BATTLE_MAIN), retry tapping Attack once.
         card_screen = None
-        for _ in range(18):
+        attack_retried = False
+        for attempt in range(20):
             s = self.device.snapshot()
             sc, _ = self.vision.detect_scene(s)
             if sc == Scene.BATTLE_CARDS:
-                time.sleep(0.42)
+                time.sleep(0.68)
                 card_screen = self.device.snapshot()
                 break
+            if sc == Scene.BATTLE_MAIN and attempt == 6 and not attack_retried:
+                attack_retried = True
+                log.info("点击 Attack 后仍在主战斗界面，自动补点一次 Attack 按钮")
+                self.device.touch_rect(BTN_ATTACK, delay=0.55)
+                continue
             time.sleep(0.12)
 
         if card_screen is None:
@@ -586,32 +567,43 @@ class AdaptiveBattleEngine:
         cards, np_visual_ready = self.vision.perceive_command_cards(card_screen)
 
         # Determine which NP cards are ready
-        def _is_np_ready(s: int) -> bool:
+        def _is_np_ready(s: int, allow_visual_confirm: bool = False) -> bool:
             if state is not None:
                 if not state.alive[s - 1]:
                     return False
-                # Trust structured NP% read from BATTLE_MAIN (prevents false-positive NP clicks at 0% NP!)
-                return state.np_values[s - 1] >= 100
+                if state.np_values[s - 1] >= 100:
+                    return True
+                # If AI explicitly saw >=100% NP (e.g. glowing 100% digit missed by template match)
+                # AND the NP card visibly rendered on the card-select screen, allow it!
+                return bool(allow_visual_confirm and np_visual_ready[s - 1])
             return bool(np_visual_ready[s - 1])
 
         np_slots_to_use: List[int] = []
         if ai_plan and isinstance(ai_plan.get("use_np_slots"), list):
             for s in ai_plan["use_np_slots"]:
-                if s in (1, 2, 3) and _is_np_ready(s):
+                if s in (1, 2, 3) and s not in np_slots_to_use and _is_np_ready(s, allow_visual_confirm=True):
                     np_slots_to_use.append(s)
+            # In normal farming/interludes (burst_all_np=True, not holding for enemy Invincible/Evade),
+            # never leave a >=100% NP unused if AI omitted it!
+            reason_txt = str(ai_plan.get("reason", "") or "")
+            holding_for_gimmick = bool(self.tactical_guide_brief) or any(
+                k in reason_txt for k in ("无敌", "回避", "留宝具", "保留宝具")
+            )
+            if not np_slots_to_use and self.cfg.gameplay.burst_all_np and not holding_for_gimmick:
+                order = list(self.cfg.gameplay.prefer_dps_slots) + [1, 2, 3]
+                for s in order:
+                    if s in (1, 2, 3) and s not in np_slots_to_use and _is_np_ready(s):
+                        np_slots_to_use.append(s)
         elif scripted_nps is not None:
             for s in scripted_nps:
-                if _is_np_ready(s):
+                if s in (1, 2, 3) and s not in np_slots_to_use and _is_np_ready(s):
                     np_slots_to_use.append(s)
         elif self.cfg.gameplay.burst_all_np:
             # Order NP by prefer_dps_slots first
             order = list(self.cfg.gameplay.prefer_dps_slots) + [1, 2, 3]
-            seen = set()
             for s in order:
-                if s in (1, 2, 3) and s not in seen:
-                    seen.add(s)
-                    if _is_np_ready(s):
-                        np_slots_to_use.append(s)
+                if s in (1, 2, 3) and s not in np_slots_to_use and _is_np_ready(s):
+                    np_slots_to_use.append(s)
 
         np_slots_to_use = np_slots_to_use[:3]
         prefer_color = str(ai_plan.get("prefer_color", "AUTO")) if ai_plan else "AUTO"
@@ -625,26 +617,35 @@ class AdaptiveBattleEngine:
             [(c.index + 1, c.color, f"adv={c.advantage}", f"star={c.crit_star}", f"grp={c.servant_cluster}") for c in cards],
         )
 
-        # Click NPs first, then Command Cards (fast BBC-like cadence!)
+        # Click NPs first (with slightly longer delay so FGO reliably registers NP card taps), then Command Cards
         for s in np_slots_to_use:
-            self.device.touch_rect(NP_CARD_POS[s - 1], delay=0.12)
+            self.device.touch_rect(NP_CARD_POS[s - 1], delay=0.24)
         for ci in cmd_indices:
-            self.device.touch_rect(COMMAND_CARD_POS[ci], delay=0.12)
+            self.device.touch_rect(COMMAND_CARD_POS[ci], delay=0.16)
 
-        # Safety verify: only re-check when an NP card was clicked (in case NP was sealed/unready)
+        # Safety verify: if NP tap was dropped during fly-in, RETRY the NP card(s) FIRST before falling back to normal cards!
         if np_slots_to_use:
-            time.sleep(0.32)
+            time.sleep(0.45)
             check_scr = self.device.snapshot()
             sc, _ = self.vision.detect_scene(check_scr)
             if sc == Scene.BATTLE_CARDS:
-                log.warning("仍在选卡界面（可能宝具未满或被封印），自动补点剩余普通指令卡")
-                remaining = [c.index for c in cards if c.index not in cmd_indices and not c.sealed]
-                remaining += [c.index for c in cards if c.index not in cmd_indices and c.index not in remaining]
-                for ci in remaining[:3]:
-                    self.device.touch_rect(COMMAND_CARD_POS[ci], delay=0.12)
-                    s2 = self.device.snapshot()
-                    if self.vision.detect_scene(s2)[0] != Scene.BATTLE_CARDS:
-                        break
+                log.info("仍在选卡界面 -> 先重试点击宝具卡 %s（防止动画滑入期间漏点）", np_slots_to_use)
+                for s in np_slots_to_use:
+                    self.device.touch_rect(NP_CARD_POS[s - 1], delay=0.25)
+                time.sleep(0.42)
+                check_scr2 = self.device.snapshot()
+                sc2, _ = self.vision.detect_scene(check_scr2)
+                if sc2 == Scene.BATTLE_CARDS:
+                    log.warning("重试宝具后仍在选卡界面（可能宝具未满或被封印），按 绿->蓝->红 顺序补点剩余普通指令卡")
+                    rem_cards = [c for c in cards if c.index not in cmd_indices]
+                    rem_indices = pick_best_command_cards(rem_cards, len(rem_cards))
+                    for ci in rem_indices[:3]:
+                        self.device.touch_rect(COMMAND_CARD_POS[ci], delay=0.16)
+                        s2 = self.device.snapshot()
+                        if self.vision.detect_scene(s2)[0] != Scene.BATTLE_CARDS:
+                            break
+        # Brief settle so card-select exit animation completes before the main loop snapshots again
+        time.sleep(0.45)
 
 
 class InterludeRunner:
@@ -670,6 +671,7 @@ class InterludeRunner:
         self.stop_event = stop_event
         self.status_callback = status_callback
         self.battle = AdaptiveBattleEngine(device, vision, ai, cfg)
+        self.team_builder = ScratchTeamBuilder(device, vision, cfg)
         self.guide_client = MooncellGuideClient(wiki_api=cfg.gameplay.guide_wiki_url)
         self.completed_quests = 0
         self._unknown_since: Optional[float] = None
@@ -778,6 +780,7 @@ class InterludeRunner:
         self._saw_story_or_battle = False
         self._resolving_formation = False
         self._formation_steps.clear()
+        self.team_builder.reset()
         self._team_confirm_streak = 0
         self._assist_streak = 0
         guard = self.cfg.gameplay.interlude_guard if interlude_guard is None else bool(interlude_guard)
@@ -861,17 +864,19 @@ class InterludeRunner:
 
         # Exact calibrated 1920x1080 discrete FGO formation buttons (zero misclicks!)
         discrete_map: Dict[str, Tuple[int, int]] = {
-            "close_popup": (960, 890),
-            "confirm_popup": (1255, 900),
-            "cancel_popup": (665, 900),
-            "auto_form": (505, 995),
+            "close_popup": (960, 905),
+            "confirm_popup": (1250, 905),
+            "cancel_popup": (670, 905),
+            "choose_support_source": (1240, 720),
+            "choose_own_source": (685, 720),
+            "auto_form": (450, 955),
             "decide": (1760, 995),
-            "click_slot_1": (200, 520),
-            "click_slot_2": (495, 520),
-            "click_slot_3": (795, 520),
-            "click_slot_4": (1110, 520),
-            "click_slot_5": (1410, 520),
-            "click_slot_6": (1710, 520),
+            "click_slot_1": (195, 520),
+            "click_slot_2": (500, 520),
+            "click_slot_3": (805, 520),
+            "click_slot_4": (1125, 520),
+            "click_slot_5": (1430, 520),
+            "click_slot_6": (1735, 520),
         }
         if act in discrete_map:
             px, py = discrete_map[act]
@@ -976,15 +981,40 @@ class InterludeRunner:
             if scene in (Scene.BATTLE_MAIN, Scene.STORY_SKIP, Scene.ASSIST_SELECT, Scene.TEAM_CONFIRM):
                 self._stage_quest_attempts = 0
 
-            # If we left team/formation screens completely into battle/loading/story/assist, exit formation-resolve mode
-            if self._resolving_formation and scene in (
-                Scene.BATTLE_MAIN, Scene.BATTLE_CARDS, Scene.STORY_SKIP, Scene.ASSIST_SELECT, Scene.BATTLE_RESULT
-            ):
+            # If we left team/formation screens completely into battle/story/result/support-missing, exit formation-resolve mode.
+            # Also exit immediately upon Scene.LOADING after clicking '开始任务' (battle is loading!).
+            # NOTE: Keep formation mode active on Scene.ASSIST_SELECT while ScratchTeamBuilder is picking the
+            # restricted guest support servant via '从助战中编队'!
+            exit_formation_scenes = (
+                Scene.BATTLE_MAIN, Scene.BATTLE_CARDS, Scene.STORY_SKIP, Scene.BATTLE_RESULT, Scene.SUPPORT_MISSING
+            )
+            if not self.team_builder.active:
+                exit_formation_scenes = exit_formation_scenes + (Scene.ASSIST_SELECT,)
+            elif self.team_builder.start_attempts > 0:
+                exit_formation_scenes = exit_formation_scenes + (Scene.LOADING,)
+            if self._resolving_formation and scene in exit_formation_scenes:
                 self._resolving_formation = False
                 self._formation_steps.clear()
+                self.team_builder.reset()
+
+            # While actively building a scratch team at 0 Token, let ScratchTeamBuilder drive all formation screens
+            if self.team_builder.active and scene in (
+                Scene.FORMATION_RESTRICTED, Scene.TEAM_CONFIRM, Scene.ASSIST_SELECT, Scene.UNKNOWN
+            ):
+                self._emit_status("AI接管中: 肖像自动组队")
+                tb_res = self.team_builder.step(screen, scene)
+                if tb_res == "continue":
+                    continue
+                # Fallback to VLM formation resolver if ScratchTeamBuilder hits an unusual edge case
+                self.team_builder.reset()
+                if not self.ai.is_ready:
+                    log.error("自动组队遇到特殊限制且未配置 AI API Key，暂停等待人工处理。")
+                    break
 
             # While actively resolving a formation restriction with AI, keep letting AI drive team-editing screens
-            if self._resolving_formation and scene in (Scene.FORMATION_RESTRICTED, Scene.TEAM_CONFIRM, Scene.UNKNOWN):
+            if self._resolving_formation and not self.team_builder.active and scene in (
+                Scene.FORMATION_RESTRICTED, Scene.TEAM_CONFIRM, Scene.UNKNOWN
+            ):
                 if len(self._formation_steps) >= 15:
                     log.error("自动调整编制限制已尝试 15 步仍未完成，暂停等待人工处理。")
                     break
@@ -1028,6 +1058,15 @@ class InterludeRunner:
 
             elif scene == Scene.FORMATION_RESTRICTED:
                 log.warning("⚠️ 检测到『编制限制 / 编成条件』！")
+                if self.cfg.gameplay.auto_build_restricted_team:
+                    self._resolving_formation = True
+                    self._formation_steps.clear()
+                    self.team_builder.start()
+                    self._emit_status("AI接管中: 肖像自动组队")
+                    tb_res = self.team_builder.step(screen, scene)
+                    if tb_res == "continue":
+                        continue
+                    self.team_builder.reset()
                 if not self.ai.is_ready:
                     log.error("当前未配置 AI API Key，无法自动解析编制限制。请手动调整编队或配置 AI 后重试。")
                     time.sleep(3.0)
@@ -1040,9 +1079,29 @@ class InterludeRunner:
                     break
 
             elif scene == Scene.TEAM_CONFIRM:
+                # Proactively detect restricted/empty frontline slots on TEAM_CONFIRM even if popup was already closed
+                if self.cfg.gameplay.auto_build_restricted_team and self._team_confirm_streak == 0:
+                    slots = analyze_team_slots(screen)
+                    if any(s == "restricted_empty" for s in slots) or any(s == "empty" for s in slots[:3]):
+                        log.warning("⚠️ 编队确认界面检测到限制/前排空位 (%s) -> 启动 0-Token 肖像自动组队！", slots)
+                        self._resolving_formation = True
+                        self._formation_steps.clear()
+                        self.team_builder.start()
+                        self._emit_status("AI接管中: 肖像自动组队")
+                        if self.team_builder.step(screen, scene) == "continue":
+                            continue
+                        self.team_builder.reset()
+
                 self._team_confirm_streak += 1
                 if self._team_confirm_streak >= 2:
                     log.warning("⚠️ 连续点击『开始任务』%d 次均未出击（疑似被『编制限制 / 先发成员不足』弹窗拦截）！", self._team_confirm_streak)
+                    if self.cfg.gameplay.auto_build_restricted_team:
+                        self._resolving_formation = True
+                        self._formation_steps.clear()
+                        self.team_builder.start()
+                        if self.team_builder.step(screen, scene) == "continue":
+                            continue
+                        self.team_builder.reset()
                     if not self.ai.is_ready:
                         log.error("未配置 AI，请手动关闭编制限制并调整队伍后继续。")
                         time.sleep(3.0)
@@ -1122,11 +1181,12 @@ class InterludeRunner:
             elif scene == Scene.INTERLUDE_MENU:
                 m_inter = self.vision.match(screen, self.vision.ipath("gotoInterlude.png"), roi=(0, 80, 360, 320), threshold=0.75)
                 if m_inter.found:
-                    # We are INSIDE a chapter stage (which can contain BOTH brown Interludes AND green Free Quests!).
-                    # First use 0-Token color classification on slot 0 (Interlude=brown, Free Quest=green):
+                    # We are INSIDE a chapter stage (which can contain brown Interludes, green Free Quests, or red Rank Up quests!).
+                    # First use 0-Token color classification on slot 0 (Interlude=brown, Free Quest=green, Rank Up=red):
                     top_kind = classify_stage_top_quest(screen)
-                    if top_kind == "free_quest":
-                        log.info("🛡️ [颜色识别] 章节舞台最上方是绿色『自由关卡』（本舞台幕间已清空）-> 0 Token 点击左上角『前往幕间物语』返回总列表！")
+                    if top_kind in ("free_quest", "rankup"):
+                        kind_lbl = "绿色『自由关卡』" if top_kind == "free_quest" else "红色『强化任务/非幕间』"
+                        log.info("🛡️ [颜色识别] 章节舞台最上方是%s（本舞台幕间已清空）-> 0 Token 点击左上角『前往幕间物语』返回总列表！", kind_lbl)
                         self._stage_quest_attempts = 0
                         self.device.touch(m_inter.center[0], m_inter.center[1], delay=1.5)
                     elif top_kind == "interlude" and self._stage_quest_attempts < 2:
@@ -1135,14 +1195,14 @@ class InterludeRunner:
                         self.device.touch(1400, 270, delay=1.6)
                     elif self._stage_quest_attempts < 2 and self.ai.is_ready:
                         self._stage_quest_attempts += 1
-                        log.info("已在幕间舞台（颜色未命中常规棕/绿）-> 交由 AI 严格区分『幕间物语』与『自由关卡』(第 %d 次)", self._stage_quest_attempts)
+                        log.info("已在幕间舞台（颜色未命中常规棕/绿/红）-> 交由 AI 严格区分『幕间物语』与『自由关卡/强化任务』(第 %d 次)", self._stage_quest_attempts)
                         act = self.ai.resolve_unknown_or_menu(
                             screen,
                             "当前处于某章节的舞台关卡列表界面（左上角有『前往幕间物语』返回按钮）。"
-                            "请注意严格区分『幕间物语』(棕色横幅) 和普通『自由关卡』(绿色横幅)："
+                            "请注意严格区分『幕间物语』(棕色横幅) 与『自由关卡』(绿色横幅)、『强化任务』(红色横幅)："
                             "1. 只有当右侧列表中明确存在未通关的棕色『幕间物语』关卡时，才点击最顶部第 1 个未通关棕色幕间物语条目进入！"
-                            "2. 严禁点击绿色普通『自由关卡』(Free Quest) 或已标注 CLEAR 的关卡！"
-                            "3. 如果右侧已经没有任何未通关的『幕间物语』关卡（例如只剩下绿色自由关卡），请直接点击左上角『前往幕间物语』按钮返回幕间总列表！",
+                            "2. 严禁点击绿色普通『自由关卡』、红色『强化任务』(Rank Up Quest) 或已标注 CLEAR 的关卡！"
+                            "3. 如果右侧已经没有任何未通关的『幕间物语』关卡，请直接点击左上角『前往幕间物语』按钮返回幕间总列表！",
                         )
                         if not self._handle_ai_action(act):
                             return "done"
@@ -1151,6 +1211,21 @@ class InterludeRunner:
                         self._stage_quest_attempts = 0
                         self.device.touch(m_inter.center[0], m_inter.center[1], delay=1.5)
                 else:
+                    # 1) Chaldea Gate hub ('迦勒底之门'): go straight to the brown '幕间物语' banner (NEVER '强化任务' or '每日任务'!)
+                    chaldea_btn = self.vision.find_chaldea_gate_interlude_button(screen)
+                    if chaldea_btn is not None:
+                        self._stage_quest_attempts = 0
+                        log.info("🛡️ [迦勒底之门] 0-Token 精准点击中间棕色『幕间物语』入口 %s（跳过每日任务与强化任务）", chaldea_btn)
+                        self.device.touch(chaldea_btn[0], chaldea_btn[1], delay=1.6)
+                        continue
+                    # 2) Accidentally entered '强化任务' / '每日任务' red quest list -> exit immediately via top-left '关闭'!
+                    non_inter = self.vision.detect_non_interlude_quest_list(screen)
+                    if non_inter is not None:
+                        self._stage_quest_attempts = 0
+                        log.warning("🛡️ [防误刷强化/日常] 检测到误入非幕间列表 (%s) -> 0-Token 点击左上角『关闭』退回迦勒底之门！", non_inter)
+                        self.device.touch_rect(BTN_SERVANT_SELECT_CLOSE, delay=1.5)
+                        continue
+                    # 3) Genuine '幕间物语' master list
                     top_entry = self.vision.find_topmost_interlude_entry(screen)
                     if top_entry is not None and self._stage_quest_attempts < 2:
                         self._stage_quest_attempts += 1
@@ -1164,13 +1239,14 @@ class InterludeRunner:
                     elif self.ai.is_ready:
                         act = self.ai.resolve_unknown_or_menu(
                             screen,
-                            "当前处于菜单/终端/地图/关卡列表界面。目标只刷『幕间物语』，严禁刷普通自由关卡："
-                            "1. 如果画面是『幕间物语』列表，必须严格按从上到下顺序优先点击最顶部第 1 个未通关的棕色幕间关卡"
-                            "（严禁跳过第 1 个去点第 2 个，哪怕第 2 个标有『上次执行』或『新！』）；只有最顶部第 1 个明确标注『前往故事的舞台』时才点『前往故事的舞台』。"
-                            "2. 如果画面是『迦勒底之门』界面，请点击『幕间物语』入口（若未看到，在右侧列表上下滑动寻找）。"
-                            "3. 如果画面是主界面『终端』(左上角有『通知』、右上角有『交换道具』、右侧是各章节/特异点/异闻带横幅)："
-                            "   若底部菜单展开着先点右下『关闭』，然后在右侧横幅区域滑动（swipe，从 nx=740,ny=260 滑到 nx=740,ny=850 往上翻列表，或反方向）找到『迦勒底之门』并点击进入！严禁再点右下角『菜单』！"
-                            "4. 如果画面在某具体章节地图内（左上角有『管理室』），点击左上角『管理室』返回终端。",
+                            "当前处于菜单/终端/地图/关卡列表界面。目标只刷『幕间物语』，严禁刷普通自由关卡、每日任务或红色『强化任务』(Rank Up Quest)："
+                            "1. 如果画面是『强化任务』或『每日任务』列表（右上角写着『强化任务』/『每日任务』、右侧为红色关卡卡片），严禁点击任何关卡！必须立刻点击左上角『关闭』退出！"
+                            "2. 如果画面是『幕间物语』列表，必须严格按从上到下顺序优先点击最顶部第 1 个未通关的棕色幕间关卡"
+                            "（严禁跳过第 1 个去点第 2 个）；只有最顶部第 1 个明确标注『前往故事的舞台』时才点『前往故事的舞台』。"
+                            "3. 如果画面是『迦勒底之门』界面，必须点击中间棕色的『幕间物语』入口，严禁点绿色的『每日任务』或红色的『强化任务』！"
+                            "4. 如果画面是主界面『终端』(左上角有『通知』、右上角有『交换道具』、右侧是各章节横幅)："
+                            "   若底部菜单展开着先点右下『关闭』，然后在右侧横幅区域滑动找到『迦勒底之门』并点击进入！严禁再点右下角『菜单』！"
+                            "5. 如果画面在某具体章节地图内（左上角有『管理室』），点击左上角『管理室』返回终端。",
                         )
                         if not self._handle_ai_action(act):
                             return "done"
